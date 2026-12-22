@@ -222,6 +222,8 @@ let arrayAllocationBudget
 export function checkedRead() {
 	try {
 		arrayAllocationBudget = srcEnd - position
+		if (referenceMap)
+			referenceMap.ended = true // left by the previous item of a sequence
 		let result = read()
 		if (bundledStrings) {
 			if (position >= bundledStrings.postBundlePosition)
@@ -1107,7 +1109,8 @@ currentExtensions[PACKED_REFERENCE_TAG_ID] = (data) => { // packed reference
 
 currentExtensions[28] = (read) => { 
 	// shareable http://cbor.schmorp.de/value-sharing (for structured clones)
-	if (!referenceMap) {
+	// each encode() numbers its shareable values from 0, so an item that marks any starts a new numbering
+	if (!referenceMap || referenceMap.ended) {
 		referenceMap = new Map()
 		referenceMap.id = 0
 	}
