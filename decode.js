@@ -22,7 +22,9 @@ let maxObjectSize = 16710000; // It takes over a minute to create this many keys
 // reasonable choice.
 let objectSizeLimit = maxObjectSize // objects are limited by both maxObjectSize and maxMapSize
 let strings = EMPTY_ARRAY
-let extractionFailed = false // for the current source
+let itemStart = 0 // of the current top-level item
+let completeEnd = -1 // end of the last complete item of the current source, found only when reading ahead failed
+let completeEndExact = false // the item after completeEnd is cut off, and not just unreadable for the scanner
 let stringPosition = 0
 let currentDecoder = {}
 let currentStructures
@@ -135,7 +137,7 @@ export class Decoder {
 		srcStringEnd = 0
 		srcString = null
 		strings = EMPTY_ARRAY
-		extractionFailed = false
+		completeEnd = -1
 		bundledStrings = null
 		src = source
 		// this provides cached access to the data view for a buffer if it is getting reused, which is a recommend
@@ -224,6 +226,7 @@ let arrayAllocationBudget
 export function checkedRead() {
 	try {
 		arrayAllocationBudget = srcEnd - position
+		itemStart = position
 		let result = read()
 		if (bundledStrings) {
 			if (position >= bundledStrings.postBundlePosition)
@@ -611,8 +614,43 @@ let readString16 = readStringJS
 let readString32 = readStringJS
 
 export let isNativeAccelerationEnabled = false
-export function setExtractor(extractStrings) {
+export function setExtractor(extractStrings, Scanner) {
 	isNativeAccelerationEnabled = true
+	// extractStrings reads ahead, and fails when a later string is cut off by the end of the source. The items before that
+	// string are complete, so find where they end and only read ahead to there. Returns undefined to use readStringJS.
+	function extract(length) {
+		if (completeEnd < 0) {
+			try {
+				return extractStrings(position, srcEnd, length, src)
+			} catch (error) {
+				if (!Scanner || !(position + length <= srcEnd) || !error.message.startsWith('Unexpected end of buffer'))
+					throw error
+				findCompleteEnd()
+			}
+		}
+		if (position < completeEnd) {
+			try {
+				return extractStrings(position, completeEnd, length, src)
+			} catch (error) {}
+		} else if (completeEndExact)
+			throw new Error('Unexpected end of buffer reading string')
+	}
+	function findCompleteEnd() {
+		const scanner = new Scanner(currentDecoder)
+		const source = src.subarray(itemStart, srcEnd)
+		completeEnd = itemStart
+		completeEndExact = false
+		try {
+			while (scanner.scan(source, source.length) && scanner.position <= source.length) {
+				completeEnd = itemStart + scanner.position
+				if (scanner.position === source.length || scanner.postBundlePosition) return
+				scanner.push('items', 1) // the next item, which can use the record definitions of the previous ones
+			}
+			completeEndExact = true
+		} catch (error) {
+			// the decoder itself reports what is wrong when it gets there
+		}
+	}
 	readFixedString = readString(1)
 	readString8 = readString(2)
 	readString16 = readString(3)
@@ -623,16 +661,9 @@ export function setExtractor(extractStrings) {
 			if (string == null) {
 				if (bundledStrings)
 					return readStringJS(length)
-				if (extractionFailed)
+				let extraction = extract(length)
+				if (extraction === undefined)
 					return readStringJS(length)
-				let extraction
-				try {
-					extraction = extractStrings(position, srcEnd, length, src)
-				} catch (error) {
-					// it reads ahead, so a cut-off string later in the source must not fail the complete values before it
-					extractionFailed = true
-					return readStringJS(length)
-				}
 				if (typeof extraction == 'string') {
 					string = extraction
 					strings = EMPTY_ARRAY
@@ -1340,6 +1371,9 @@ function saveState(callback) {
 	let savedSrcStringEnd = srcStringEnd
 	let savedSrcString = srcString
 	let savedStrings = strings
+	let savedItemStart = itemStart
+	let savedCompleteEnd = completeEnd
+	let savedCompleteEndExact = completeEndExact
 	let savedReferenceMap = referenceMap
 	let savedBundledStrings = bundledStrings
 	let savedPackedValues = packedValues
@@ -1374,6 +1408,9 @@ function saveState(callback) {
 		srcStringEnd = savedSrcStringEnd
 		srcString = savedSrcString
 		strings = savedStrings
+		itemStart = savedItemStart
+		completeEnd = savedCompleteEnd
+		completeEndExact = savedCompleteEndExact
 		referenceMap = savedReferenceMap
 		bundledStrings = savedBundledStrings
 		packedValues = savedPackedValues

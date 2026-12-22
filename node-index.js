@@ -5,6 +5,7 @@ export { decodeIter, encodeIter } from './iterators.js'
 export const useRecords = false
 export const mapsAsObjects = true
 import { setExtractor } from './decode.js'
+import { StructureScanner } from './scan.js'
 import { createRequire } from 'module'
 
 const nativeAccelerationDisabled = process.env.CBOR_NATIVE_ACCELERATION_DISABLED !== undefined && process.env.CBOR_NATIVE_ACCELERATION_DISABLED.toLowerCase() === 'true';
@@ -17,7 +18,7 @@ if (!nativeAccelerationDisabled) {
 		else
 			extractor = createRequire(import.meta.url)('cbor-extract')
 		if (extractor)
-			setExtractor(extractor.extractStrings)
+			setExtractor(extractor.extractStrings, StructureScanner)
 	} catch (error) {
 		// native module is optional
 	}
