@@ -22,6 +22,7 @@ let maxObjectSize = 16710000; // It takes over a minute to create this many keys
 // reasonable choice.
 let objectSizeLimit = maxObjectSize // objects are limited by both maxObjectSize and maxMapSize
 let strings = EMPTY_ARRAY
+let extractionFailed = false // for the current source
 let stringPosition = 0
 let currentDecoder = {}
 let currentStructures
@@ -134,6 +135,7 @@ export class Decoder {
 		srcStringEnd = 0
 		srcString = null
 		strings = EMPTY_ARRAY
+		extractionFailed = false
 		bundledStrings = null
 		src = source
 		// this provides cached access to the data view for a buffer if it is getting reused, which is a recommend
@@ -621,7 +623,16 @@ export function setExtractor(extractStrings) {
 			if (string == null) {
 				if (bundledStrings)
 					return readStringJS(length)
-				let extraction = extractStrings(position, srcEnd, length, src)
+				if (extractionFailed)
+					return readStringJS(length)
+				let extraction
+				try {
+					extraction = extractStrings(position, srcEnd, length, src)
+				} catch (error) {
+					// it reads ahead, so a cut-off string later in the source must not fail the complete values before it
+					extractionFailed = true
+					return readStringJS(length)
+				}
 				if (typeof extraction == 'string') {
 					string = extraction
 					strings = EMPTY_ARRAY
