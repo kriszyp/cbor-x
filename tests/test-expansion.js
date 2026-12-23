@@ -114,6 +114,42 @@ suite('expansion limits', function () {
 		assert.throws(() => decode(source(50)), /Packed expansion exceeds/)
 	})
 
+	test('a cyclic value that is read twice is still accounted for', () => {
+		const source = count => items(Buffer.concat([hex('d81c'), encoded(Array(200).fill(0).map((_, i) => i))]), hex('d81c80'),
+			// a Map with itself, a set of the shared array, and a table that replaces the array for the second read
+			...Array(count).fill(0).map((_, i) => Buffer.concat([hex('d8338481d81d008080d81cd90103a300d81d18'), Buffer.from([2 + i * 3]), hex('01d81cd90102e002d8338481d81d01808000')])))
+		setSizeLimits({ maxPackedExpansion: 0 })
+		assert.throws(() => decode(source(20)), /Packed expansion exceeds/)
+	})
+
+	test('a cyclic Map with a long array decodes', () => {
+		const map = new Map([['list', Array(1000).fill(1)]])
+		map.set('self', map)
+		const clone = new Encoder({ structuredClone: true })
+		assert.strictEqual(clone.decode(clone.encode(map)).get('list').length, 1000)
+	})
+
+	test('a referenced bignum is not converted to text repeatedly', () => {
+		setSizeLimits({ maxPackedExpansion: 10000 })
+		for (const tag of ['d81b8260e0', 'd81b8266526567457870e0', 'c48200e0', 'a1e000']) {
+			const source = count => table([10n ** 1000n], [], [], items(...Array(count).fill(hex(tag))))
+			assert.strictEqual(decode(source(2)).length, 2)
+			assert.throws(() => decode(source(40)), /Packed expansion exceeds/)
+		}
+	})
+
+	test('nested decodes share the limit of packed tables, and one copy of the source', () => {
+		const sources = new Set()
+		addExtension({ tag: 43315, decode: bytes => { sources.add(bytes.buffer); return decode(bytes) } })
+		const inner = table(Array(20000).fill(1), [], [], items(...Array(400).fill(hex('d833848101808001'))))
+		setSizeLimits({ maxPackedExpansion: 100000 })
+		assert.strictEqual(decode(table([inner], [], [], items(hex('d9a933e0')))).length, 1)
+		assert.throws(() => decode(table([inner], [], [], items(...Array(4).fill(hex('d9a933e0'))))), /Packed expansion exceeds/)
+		sources.clear()
+		assert.strictEqual(decode(items(...Array(20).fill(hex('d9a9334101')))).length, 20)
+		assert.isAtMost(sources.size, 2)
+	})
+
 	test('an extension can continue after an expansion error', () => {
 		setSizeLimits({ maxPackedExpansion: 1000 })
 		addExtension({ tag: 43314, decode: bytes => { try { return decode(bytes) } catch (error) { return 'failed' } } })
@@ -122,7 +158,7 @@ suite('expansion limits', function () {
 	})
 
 	test('a repeated long record key is not compiled', () => {
-		const count = 600, length = hex('99' + count.toString(16).padStart(4, '0')), key = 'k'.repeat(1000)
+		const count = 1200, length = hex('99' + count.toString(16).padStart(4, '0')), key = 'k'.repeat(1000)
 		const record = Buffer.concat([hex('d9e000'), length, Buffer.alloc(count, 1)])
 		const source = table([key], [], [], Buffer.concat([hex('d9dffe8319e000'), length, Buffer.alloc(count, 0xe0), items(...Array(5).fill(record))]))
 		const { Function } = globalThis
@@ -157,9 +193,10 @@ suite('expansion limits', function () {
 
 	test('nested tables can not copy a large outer table repeatedly', () => {
 		const inner = hex('d833848101808001')
-		assert.throws(() => decode(table(Array(20000).fill(1), [], [], items(...Array(1000).fill(inner)))), /tables are too large/)
+		setSizeLimits({ maxPackedExpansion: 1000 })
+		assert.throws(() => decode(table(Array(20000).fill(1), [], [], items(...Array(1000).fill(inner)))), /Packed expansion exceeds/)
 		const shared = Buffer.concat([hex('d81c'), encoded(Array(20000).fill(1))])
-		assert.throws(() => decode(items(shared, ...Array(1000).fill(hex('d83384d81d00808001')))), /tables are too large/)
+		assert.throws(() => decode(items(shared, ...Array(1000).fill(hex('d83384d81d00808001')))), /Packed expansion exceeds/)
 	})
 })
 
@@ -183,8 +220,9 @@ suite('tags do not convert arrays or objects', function () {
 		'big endian typed array': [hex('d852'), nested],
 		'epoch date string': [hex('c1'), field('1')],
 		'decimal fraction string': [hex('c48201'), field('1')],
-		'bundled string length': [hex('d9dff9821a00000004'), hex('ce6131'), hex('6060')],
-		'negative bundled string length': [hex('d9dff9821a00000003'), hex('cf20'), hex('6060')],
+		'bundled string length': [hex('d9dff9821a00000008'), hex('ce6131'), hex('6060')],
+		'fractional bundled string length': [hex('d9dff9821a00000009'), hex('cff93e00'), hex('6060')],
+		'negative bundled string length': [hex('d9dff9821a00000007'), hex('cf20'), hex('6060')],
 		'record id': [hex('d9dfff83'), nested, hex('816161'), hex('01')],
 		'legacy record id': [hex('d86983'), nested, hex('816161'), hex('01')],
 		'legacy record length': [hex('d869a1'), field('length'), hex('1a3b9aca00')],
