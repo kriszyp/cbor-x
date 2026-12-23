@@ -122,6 +122,17 @@ suite('expansion limits', function () {
 		assert.throws(() => decode(source(20)), /Packed expansion exceeds/)
 	})
 
+	test('nested cyclic values can not repeat their content without bound', () => {
+		// each level is a set that contains itself and the next level
+		const nested = (levels, id, content) => Buffer.concat([
+			...Array(levels).fill(0).map((_, i) => hex('d81cd9010282d81d19' + (id + i).toString(16).padStart(4, '0'))), content])
+		const array = Buffer.concat([hex('d81c'), encoded(Array(50000).fill(0))])
+		assert.throws(() => decode(items(array, nested(400, 1, hex('d81cd90102d81d00')))), /Packed expansion exceeds/)
+		assert.throws(() => decode(nested(400, 0, array)), /Packed expansion exceeds/)
+		setSizeLimits({ maxPackedExpansion: 0 })
+		assert.strictEqual(decode(nested(1, 0, array)).size, 2)
+	})
+
 	test('a cyclic Map with a long array decodes', () => {
 		const map = new Map([['list', Array(1000).fill(1)]])
 		map.set('self', map)
@@ -131,7 +142,7 @@ suite('expansion limits', function () {
 
 	test('a referenced bignum is not converted to text repeatedly', () => {
 		setSizeLimits({ maxPackedExpansion: 10000 })
-		for (const tag of ['d81b8260e0', 'd81b8266526567457870e0', 'c48200e0', 'a1e000']) {
+		for (const tag of ['d81b8260e0', 'd81b8266526567457870e0', 'c48200e0', 'c482e001', 'a1e000']) {
 			const source = count => table([10n ** 1000n], [], [], items(...Array(count).fill(hex(tag))))
 			assert.strictEqual(decode(source(2)).length, 2)
 			assert.throws(() => decode(source(40)), /Packed expansion exceeds/)

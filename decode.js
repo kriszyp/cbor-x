@@ -236,6 +236,8 @@ function callForEach(forEach, value) {
 	let savedConversionAllowance = conversionAllowance
 	expansionBudget = maxPackedExpansion
 	conversionAllowance = Infinity
+	compiledKeysBudget = MAX_COMPILED_KEYS_LENGTH
+	packedTableBudget = MAX_PACKED_TABLE_COPIES
 	let result = forEach(value)
 	expansionBudget = savedExpansionBudget
 	conversionAllowance = savedConversionAllowance
@@ -606,7 +608,7 @@ function createStructureReader(structure) {
 			array = array.map(safeKey)
 			let keysLength = array.reduce((total, key) => total + key.length, 0)
 			if (keysLength > compiledKeysBudget)
-				this.slowReads = -100 // try again later
+				this.slowReads = -100 // the budget may be sufficient in a later decode call
 			else {
 				compiledKeysBudget -= keysLength
 				compiledReader = new Function('r', 'return {' + array.map(key => validName.test(key) ? key + ':r()' : ('[' + JSON.stringify(key) + ']:r()')).join(',') + '}')
@@ -670,6 +672,9 @@ function spendCopy(count, bytesPerItem) {
 }
 
 // A reference to a large bignum takes a few bytes, but each conversion makes a new string.
+function numericToString(value) {
+	return typeof value === 'bigint' ? bigintToString(value) : numeric(value).toString()
+}
 function bigintToString(value) {
 	let string = value.toString()
 	if (string.length > 100) spendCopy(string.length, 1)
@@ -1091,8 +1096,8 @@ currentExtensions[3] = (buffer) => {
 }
 currentExtensions[4] = (fraction) => {
 	// best to reparse to maintain accuracy
-	let mantissa = numeric(fraction[1])
-	return +((typeof mantissa === 'bigint' ? bigintToString(mantissa) : mantissa) + 'e' + numeric(fraction[0]))
+	let [exponent, mantissa] = fraction
+	return +(numericToString(mantissa) + 'e' + numericToString(exponent))
 }
 
 currentExtensions[5] = (fraction) => {
@@ -1145,10 +1150,8 @@ currentExtensions[27] = (data) => { // http://cbor.schmorp.de/generic-object
 	if (!Array.isArray(data)) throw new Error('Generic object must be an array')
 	let [name, message, flags] = data
 	if (typeof message === 'bigint') message = bigintToString(message)
-	if (name === 'RegExp') {
-		if (typeof message === 'string') spendCopy(message.length, 1)
-		return RegExp(scalar(message), scalar(flags))
-	}
+	else if (typeof message === 'string' && name === 'RegExp') spendCopy(message.length, 1)
+	if (name === 'RegExp') return RegExp(scalar(message), scalar(flags))
 	// the message of an encoded error can be any value, but must not be converted to a string
 	return Error(message !== null && typeof message === 'object' ? '[object Object]' : message, flags)
 }
@@ -1209,6 +1212,8 @@ currentExtensions[28] = (read) => {
 	if (!referenceMap) {
 		referenceMap = new Map()
 		referenceMap.id = 0
+		// how much content of cyclic values can be read twice, and how many of its copies can be credited
+		referenceMap.rereadAllowance = referenceMap.copyCredit = srcEnd
 	}
 	let id = referenceMap.id++
 	let startingPosition = position
@@ -1232,10 +1237,21 @@ currentExtensions[28] = (read) => {
 			// have the correctly create instance be assigned as a reference, then we do the copy the properties back to the
 			// target
 			// reset the position so that the read can be repeated
+			let rereadLength = position - startingPosition
 			position = startingPosition
-			let remainingAllowance = conversionAllowance
-			conversionAllowance = startingAllowance
+			// cycles can be nested, and each level reads all of its content again, so the total has to be limited
+			referenceMap.rereadAllowance -= rereadLength
+			if (referenceMap.rereadAllowance < 0) {
+				spendCopy(-referenceMap.rereadAllowance, 8)
+				referenceMap.rereadAllowance = 0
+			}
 			arrayAllocationBudget = startingArrayBudget
+			let remainingAllowance = conversionAllowance
+			let credit = Math.min(startingAllowance - conversionAllowance, referenceMap.copyCredit)
+			if (credit > 0) { // no credit for an application's own data, which has an infinite allowance
+				referenceMap.copyCredit -= credit
+				conversionAllowance += credit
+			}
 			// the returned instance is our new target for references
 			target = targetProperties
 			referenceMap.set(id, { target })
@@ -1622,7 +1638,7 @@ export function setSizeLimits(limits) {
 	if (limits.maxMapSize) maxMapSize = limits.maxMapSize;
 	if (limits.maxArraySize) maxArraySize = limits.maxArraySize;
 	if (limits.maxObjectSize) maxObjectSize = limits.maxObjectSize;
-	if (limits.maxPackedExpansion >= 0 && typeof limits.maxPackedExpansion === 'number') maxPackedExpansion = limits.maxPackedExpansion; // zero is a valid limit
+	if (limits.maxPackedExpansion >= 0 && typeof limits.maxPackedExpansion === 'number') maxPackedExpansion = limits.maxPackedExpansion;
 	objectSizeLimit = Math.min(maxObjectSize, maxMapSize)
 }
 
