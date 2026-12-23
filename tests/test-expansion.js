@@ -1,0 +1,153 @@
+import { assert } from 'chai'
+import { Decoder, Encoder, Tag, addExtension, decode, decodeMultiple, setSizeLimits } from '../node-index.js'
+
+const encoder = new Encoder({ useRecords: false, tagUint8Array: false })
+const encoded = value => Buffer.from(encoder.encode(value))
+const hex = string => Buffer.from(string, 'hex')
+const items = (...parts) => Buffer.concat([hex('99' + parts.length.toString(16).padStart(4, '0')), ...parts])
+const table = (values, prefixes, suffixes, rump) =>
+	Buffer.concat([hex('d83384'), encoded(values), encoded(prefixes), encoded(suffixes), rump])
+const first = hex('e0') // reference to the first packed value
+const prefixed = item => Buffer.concat([hex('d8e1'), item]) // tag 225, the second prefix
+const suffixed = item => Buffer.concat([hex('d8d8'), item]) // tag 216, the first suffix
+
+// each level is a table whose only value is the outer value joined to itself
+function doubling(levels) {
+	const level = hex('d8338481d8e1e082f6e080')
+	return Buffer.concat([hex('d8338481810082f6e080'), ...Array(levels).fill(level), first])
+}
+// an array that is small in memory, but whose string form doubles with every level
+function sharedNesting(levels = 40) {
+	let value = 'd81c80'
+	for (let i = levels; i; i--) value = 'd81c82' + value + 'd81d18' + i.toString(16).padStart(2, '0')
+	return hex(value)
+}
+
+suite('expansion limits', function () {
+	this.timeout(10000)
+	const defaults = { maxArraySize: 112810000, maxMapSize: 16810000, maxObjectSize: 16710000, maxPackedExpansion: 0x4000000 }
+	teardown(() => setSizeLimits(defaults))
+
+	test('packed prefixes and suffixes still join', () => {
+		const rump = items(prefixed(encoded('b')), suffixed(encoded('b')))
+		assert.deepStrictEqual(decode(table([0], [null, 'a'], ['c'], rump)), ['ab', 'bc'])
+		assert.deepStrictEqual(decode(table([0], [null, [1]], [[3]], items(prefixed(encoded([2])), suffixed(encoded([2]))))), [[1, 2], [2, 3]])
+		assert.deepStrictEqual(decode(table([0], [null, { a: 1, b: 1 }], [], prefixed(encoded({ b: 2 })))), { a: 1, b: 2 })
+		assert.strictEqual(decode(table([0], [null, 'a'], [], prefixed(encoded(5)))), 'a5')
+		assert.strictEqual(decode(doubling(10)).length, 1024)
+	})
+
+	test('nested tables can not expand without bound', () => {
+		assert.throws(() => decode(doubling(40)), /Packed expansion exceeds 67108864 bytes/)
+		assert.strictEqual(decode(encoded(1)), 1, 'decoder is still usable')
+	})
+
+	test('joined arrays and objects follow the size limits', () => {
+		setSizeLimits({ maxArraySize: 1000, maxObjectSize: 3 })
+		assert.strictEqual(decode(doubling(9)).length, 512)
+		assert.throws(() => decode(doubling(10)), /Array length exceeds 1000/)
+		const join = object => decode(table([0], [null, { a: 1, b: 2 }], [], prefixed(encoded(object))))
+		assert.deepStrictEqual(join({ a: 3, b: 4, c: 5 }), { a: 3, b: 4, c: 5 }, 'shared properties count once')
+		assert.throws(() => join({ c: 3, d: 4 }), /Property count exceeds 3/)
+	})
+
+	test('maxPackedExpansion is configurable, covers every type, and resets for each call', () => {
+		setSizeLimits({ maxPackedExpansion: 1000 })
+		for (const [prefix, value] of [['x'.repeat(300), 'y'], [Array(50).fill(1), [1]], [{ a: 1, b: 2, c: 3, d: 4 }, { e: 5 }], [{}, 'abcdef']]) {
+			const source = count => table([0], [null, prefix], [], items(...Array(count).fill(prefixed(encoded(value)))))
+			for (let i = 0; i < 5; i++) assert.strictEqual(decode(source(2)).length, 2)
+			assert.throws(() => decode(source(4)), /Packed expansion exceeds 1000 bytes/)
+		}
+		setSizeLimits({ maxPackedExpansion: 0 })
+		assert.throws(() => decode(table([0], [null, 'a'], [], prefixed(encoded('b')))), /Packed expansion exceeds 0 bytes/)
+	})
+
+	test('decodeMultiple and nested decodes share one budget', () => {
+		setSizeLimits({ maxPackedExpansion: 1000 })
+		const source = table([0], [null, 'x'.repeat(400)], [], prefixed(encoded('y')))
+		assert.strictEqual(decodeMultiple(Buffer.concat([source, source])).length, 2)
+		assert.throws(() => decodeMultiple(Buffer.concat([source, source, source])), /Packed expansion exceeds/)
+		addExtension({ tag: 43312, decode: bytes => new Decoder().decode(bytes) })
+		const embedded = count => items(...Array(count).fill(encoded(new Tag(source, 43312))))
+		assert.strictEqual(decode(embedded(2)).length, 2)
+		assert.throws(() => decode(embedded(3)), /Packed expansion exceeds/)
+	})
+
+	test('converting a referenced value repeatedly is limited', () => {
+		setSizeLimits({ maxPackedExpansion: 10000 })
+		const list = Array(200).fill(0).map((_, i) => i), bytes = Buffer.alloc(2000, 1)
+		const cases = { set: ['d90102', list], record: ['d869', [0xe000, ['a'], ...list]], bigint: ['c2', bytes], 'big endian typed array': ['d841', bytes] }
+		for (const [label, [tag, value]] of Object.entries(cases)) {
+			const source = count => table([value], [], [], items(...Array(count).fill(Buffer.concat([hex(tag), first]))))
+			assert.strictEqual(decode(source(1)).length, 1, label)
+			assert.throws(() => decode(source(60)), /Packed expansion exceeds/, label)
+		}
+	})
+
+	test('data without references is never limited', () => {
+		setSizeLimits({ maxPackedExpansion: 0 })
+		const values = [new Set(Array(5000).fill(0).map((_, i) => i)), new Float64Array(5000), new Uint16Array(3), 2n ** 200n, [new Set([new Set([1]), 2])]]
+		for (const options of [{}, { pack: true }, { structuredClone: true }, { copyBuffers: true }]) {
+			const encoder = new Encoder(options)
+			assert.deepStrictEqual(encoder.decode(encoder.encode(values)), values)
+		}
+		const strings = Array(100).fill({ name: 'a repeated string', other: 'another one' })
+		const pack = new Encoder({ pack: true })
+		assert.deepStrictEqual(pack.decode(pack.encode(strings)), strings)
+	})
+
+	test('nested tables can not copy a large outer table repeatedly', () => {
+		const inner = hex('d833848101808001')
+		assert.throws(() => decode(table(Array(20000).fill(1), [], [], items(...Array(1000).fill(inner)))), /tables are too large/)
+	})
+})
+
+suite('tags do not convert arrays or objects', function () {
+	this.timeout(10000)
+	const nested = sharedNesting()
+	const field = name => encoded(name)
+	const cases = {
+		'date string': [hex('c0'), nested],
+		'epoch date': [hex('c1'), nested],
+		'bigint': [hex('c2'), nested],
+		'negative bigint': [hex('c3'), nested],
+		'decimal fraction exponent': [hex('c482'), nested, hex('01')],
+		'decimal fraction mantissa': [hex('c48201'), nested],
+		'bigfloat exponent': [hex('c582'), nested, hex('01')],
+		'bigfloat mantissa': [hex('c58201'), nested],
+		'generic object name': [hex('d81b82'), nested, hex('60')],
+		'error message': [hex('d81b82'), field('Error'), nested],
+		'regexp source': [hex('d81b82'), field('RegExp'), nested],
+		'regexp flags': [hex('d81b83'), field('RegExp'), field('a'), nested],
+		'typed array buffer': [hex('d856a1'), field('buffer'), hex('81'), nested],
+		'typed array length': [hex('d840a1'), field('buffer'), hex('1a11e1a300')],
+		'big endian typed array': [hex('d852'), nested],
+		'record id': [hex('d9dfff83'), nested, hex('816161'), hex('01')],
+		'legacy record id': [hex('d86983'), nested, hex('816161'), hex('01')],
+		'legacy record length': [hex('d869a1'), field('length'), hex('1a3b9aca00')],
+		'record definitions id': [hex('d9dffe83'), nested, hex('816161'), hex('01')],
+		'string prefix': [hex('d833848100'), hex('82f66161'), hex('80'), hex('d8e1'), nested],
+		// the first two reads use no keys, the third compiles a reader from them
+		'record key': [hex('d9dffe83'), hex('19e000'), hex('81'), nested, hex('83d9e00080d9e00080d9e0008101')]
+	}
+	for (const [label, parts] of Object.entries(cases)) {
+		test(label, () => {
+			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type/)
+		})
+	}
+
+	test('valid content still decodes', () => {
+		assert.strictEqual(decode(hex('c074323031332d30332d32315432303a30343a30305a')).getTime(), 1363896240000)
+		assert.strictEqual(decode(hex('c48221196ab3')), 273.15)
+		assert.strictEqual(decode(hex('c5822003')), 1.5)
+		assert.strictEqual(decode(encoded(/a+/gi)).flags, 'gi')
+		assert.strictEqual(decode(encoded(new TypeError('x'))).message, 'x')
+	})
+
+	test('a record id that no tag can refer to is not stored', () => {
+		// followed by tag 'Shrd', which copies the structures
+		const [record, shared] = decode(hex('82d9dfff831a0fffffff81616101da5368726401'))
+		assert.deepStrictEqual(record, { a: 1 })
+		assert.strictEqual(shared.structures.length, 0)
+	})
+})
