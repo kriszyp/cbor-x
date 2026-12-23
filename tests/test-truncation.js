@@ -463,7 +463,7 @@ suite('deeply nested input', function () {
 })
 
 suite('size limits', function () {
-	const defaults = { maxArraySize: 112810000, maxMapSize: 16810000, maxObjectSize: 16710000 }
+	const defaults = { maxArraySize: 112810000, maxMapSize: 16810000, maxObjectSize: 16710000, maxPackedExpansion: 0x4000000 }
 	teardown(() => setSizeLimits(defaults))
 	const definiteMap = Buffer.from([0xa6, ...[1, 2, 3, 4, 5, 6].flatMap(i => [0x61, 0x60 + i, i])])
 	const indefiniteMap = Buffer.from([0xbf, ...definiteMap.subarray(1), 0xff])
