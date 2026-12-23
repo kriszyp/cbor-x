@@ -8,7 +8,7 @@ export interface SizeLimitOptions {
 	maxArraySize: number;
 	maxMapSize: number;
 	maxObjectSize: number;
-	maxPackedExpansion: number;
+	maxPackedExpansion?: number;
 }
 export interface Options {
 	alwaysUseFloat?: boolean

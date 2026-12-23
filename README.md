@@ -248,7 +248,7 @@ setSizeLimits({
 
 `maxMapSize` limits the entries of a decoded `Map`. A map decoded as an object (with `mapsAsObjects`) is limited to the smaller of `maxObjectSize` and `maxMapSize`.
 
-`maxPackedExpansion` limits, approximately in bytes, how much one `decode` or `decodeMultiple` call may add by copying values that the source holds only once: joining packed CBOR prefixes and suffixes, and converting repeatedly referenced values. Without it, a few hundred bytes could expand to fill all memory. `maxArraySize` and `maxObjectSize` also apply to joined arrays and objects. Cbor-x never encodes prefixes or suffixes, so this does not affect data it has encoded.
+`maxPackedExpansion` limits, approximately in bytes, how much one `decode` or `decodeMultiple` call may add by copying values that the source holds only once: joining packed CBOR prefixes and suffixes, converting repeatedly referenced values, and decoding a referenced byte string again in an extension. Copies up to the size of the source are not counted, so `0` still allows ordinary data. Without it, a few hundred bytes could expand to fill all memory. `maxArraySize` and `maxObjectSize` also apply to joined arrays and objects. Cbor-x never encodes prefixes or suffixes, so this does not affect data it has encoded.
 
 Declared array and map lengths are also always validated against the number of bytes remaining in the source, so truncated or malformed input is rejected immediately instead of allocating for the length it claims. These limits are for bounding legitimately encoded (but unwanted) large data.
 

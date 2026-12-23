@@ -53,20 +53,27 @@ suite('expansion limits', function () {
 
 	test('maxPackedExpansion is configurable, covers every type, and resets for each call', () => {
 		setSizeLimits({ maxPackedExpansion: 1000 })
-		for (const [prefix, value] of [['x'.repeat(300), 'y'], [Array(50).fill(1), [1]], [{ a: 1, b: 2, c: 3, d: 4 }, { e: 5 }], [{}, 'abcdef']]) {
+		for (const [prefix, value] of [['x'.repeat(300), 'y'], [Array(50).fill(1), [1]], [Object.fromEntries([...'abcdefghijkl'].map(key => [key, 1])), { m: 1 }]]) {
 			const source = count => table([0], [null, prefix], [], items(...Array(count).fill(prefixed(encoded(value)))))
 			for (let i = 0; i < 5; i++) assert.strictEqual(decode(source(2)).length, 2)
-			assert.throws(() => decode(source(4)), /Packed expansion exceeds 1000 bytes/)
+			assert.throws(() => decode(source(50)), /Packed expansion exceeds 1000 bytes/)
 		}
+		assert.throws(() => decode(table(['abcdefghijkl'], [null, {}], [], items(...Array(50).fill(prefixed(first))))), /Packed expansion exceeds 1000 bytes/)
 		setSizeLimits({ maxPackedExpansion: 0 })
-		assert.throws(() => decode(table([0], [null, 'a'], [], prefixed(encoded('b')))), /Packed expansion exceeds 0 bytes/)
+		assert.strictEqual(decode(table([0], [null, 'a'], [], prefixed(encoded('b')))), 'ab', 'less than the source size')
+		assert.throws(() => decode(doubling(10)), /Packed expansion exceeds 0 bytes/)
+		setSizeLimits({ maxPackedExpansion: NaN })
+		assert.throws(() => decode(doubling(10)), /Packed expansion exceeds 0 bytes/, 'an invalid limit is ignored')
 	})
 
 	test('decodeMultiple and nested decodes share one budget', () => {
 		setSizeLimits({ maxPackedExpansion: 1000 })
-		const source = table([0], [null, 'x'.repeat(400)], [], prefixed(encoded('y')))
+		const source = table([0], [null, 'x'.repeat(100)], [], items(...Array(6).fill(prefixed(encoded('y')))))
 		assert.strictEqual(decodeMultiple(Buffer.concat([source, source])).length, 2)
 		assert.throws(() => decodeMultiple(Buffer.concat([source, source, source])), /Packed expansion exceeds/)
+		let count = 0
+		decodeMultiple(Buffer.alloc(20), () => { count += decode(source).length })
+		assert.strictEqual(count, 120, 'a forEach callback has its own budget')
 		addExtension({ tag: 43312, decode: bytes => new Decoder().decode(bytes) })
 		const embedded = count => items(...Array(count).fill(encoded(new Tag(source, 43312))))
 		assert.strictEqual(decode(embedded(2)).length, 2)
@@ -84,6 +91,51 @@ suite('expansion limits', function () {
 		}
 	})
 
+	test('a referenced byte string that an extension decodes is limited', () => {
+		addExtension({ tag: 43313, decode: bytes => new Decoder().decode(bytes) })
+		const source = count => table([encoded(new Set(Array(200).fill(0).map((_, i) => i)))], [], [], items(...Array(count).fill(hex('d9a931e0'))))
+		setSizeLimits({ maxPackedExpansion: 0 })
+		assert.strictEqual(decode(source(1))[0].size, 200)
+		assert.throws(() => decode(source(5)), /Packed expansion exceeds/)
+	})
+
+	test('sets are only made from arrays', () => {
+		for (const collection of ['d9010283010203', 'd90103a10102'])
+			assert.throws(() => decode(hex('82d81c' + collection + 'd90102d81d00')), /must be an array/)
+	})
+
+	test('a cyclic value that resolves to a reference is limited', () => {
+		setSizeLimits({ maxPackedExpansion: 10000 })
+		const object = Object.fromEntries(Array(50).fill(0).map((_, i) => ['k' + i, i]))
+		// tag 28 on a table that refers to its own id, and then results in the shared object
+		const copy = i => Buffer.concat([hex('d81cd8338481d81d19'), hex(i.toString(16).padStart(4, '0')), hex('8080d81d00')])
+		const source = count => items(Buffer.concat([hex('d81c'), encoded(object)]), ...Array(count).fill(0).map((_, i) => copy(i + 1)))
+		assert.deepStrictEqual(decode(source(1)), [object, object])
+		assert.throws(() => decode(source(50)), /Packed expansion exceeds/)
+	})
+
+	test('an extension can continue after an expansion error', () => {
+		setSizeLimits({ maxPackedExpansion: 1000 })
+		addExtension({ tag: 43314, decode: bytes => { try { return decode(bytes) } catch (error) { return 'failed' } } })
+		const small = table([0], [null, 'x'.repeat(100)], [], items(...Array(6).fill(prefixed(encoded('y')))))
+		assert.deepStrictEqual(decode(items(encoded(new Tag(doubling(20), 43314)), small))[0], 'failed')
+	})
+
+	test('a repeated long record key is not compiled', () => {
+		const count = 600, length = hex('99' + count.toString(16).padStart(4, '0')), key = 'k'.repeat(1000)
+		const record = Buffer.concat([hex('d9e000'), length, Buffer.alloc(count, 1)])
+		const source = table([key], [], [], Buffer.concat([hex('d9dffe8319e000'), length, Buffer.alloc(count, 0xe0), items(...Array(5).fill(record))]))
+		const { Function } = globalThis
+		let compiled = 0
+		globalThis.Function = function(...args) { compiled++; return Function(...args) }
+		try {
+			assert.deepStrictEqual(decode(source), Array(5).fill({ [key]: 1 }))
+		} finally {
+			globalThis.Function = Function
+		}
+		assert.strictEqual(compiled, 0)
+	})
+
 	test('data without references is never limited', () => {
 		setSizeLimits({ maxPackedExpansion: 0 })
 		const values = [new Set(Array(5000).fill(0).map((_, i) => i)), new Float64Array(5000), new Uint16Array(3), 2n ** 200n, [new Set([new Set([1]), 2])]]
@@ -94,11 +146,20 @@ suite('expansion limits', function () {
 		const strings = Array(100).fill({ name: 'a repeated string', other: 'another one' })
 		const pack = new Encoder({ pack: true })
 		assert.deepStrictEqual(pack.decode(pack.encode(strings)), strings)
+		const cyclic = new Map([['data', new Float64Array(1000)]])
+		cyclic.set('self', cyclic)
+		const clone = new Encoder({ structuredClone: true, copyBuffers: true })
+		const copy = clone.decode(clone.encode(cyclic))
+		assert.strictEqual(copy.get('data').length, 1000)
+		// structures as written for saveStructures
+		assert.strictEqual(decode(hex('d9dffe8319e000816161da5368726401')).structures.length, 1)
 	})
 
 	test('nested tables can not copy a large outer table repeatedly', () => {
 		const inner = hex('d833848101808001')
 		assert.throws(() => decode(table(Array(20000).fill(1), [], [], items(...Array(1000).fill(inner)))), /tables are too large/)
+		const shared = Buffer.concat([hex('d81c'), encoded(Array(20000).fill(1))])
+		assert.throws(() => decode(items(shared, ...Array(1000).fill(hex('d83384d81d00808001')))), /tables are too large/)
 	})
 })
 
@@ -115,13 +176,15 @@ suite('tags do not convert arrays or objects', function () {
 		'decimal fraction mantissa': [hex('c48201'), nested],
 		'bigfloat exponent': [hex('c582'), nested, hex('01')],
 		'bigfloat mantissa': [hex('c58201'), nested],
-		'generic object name': [hex('d81b82'), nested, hex('60')],
-		'error message': [hex('d81b82'), field('Error'), nested],
 		'regexp source': [hex('d81b82'), field('RegExp'), nested],
 		'regexp flags': [hex('d81b83'), field('RegExp'), field('a'), nested],
 		'typed array buffer': [hex('d856a1'), field('buffer'), hex('81'), nested],
 		'typed array length': [hex('d840a1'), field('buffer'), hex('1a11e1a300')],
 		'big endian typed array': [hex('d852'), nested],
+		'epoch date string': [hex('c1'), field('1')],
+		'decimal fraction string': [hex('c48201'), field('1')],
+		'bundled string length': [hex('d9dff9821a00000004'), hex('ce6131'), hex('6060')],
+		'negative bundled string length': [hex('d9dff9821a00000003'), hex('cf20'), hex('6060')],
 		'record id': [hex('d9dfff83'), nested, hex('816161'), hex('01')],
 		'legacy record id': [hex('d86983'), nested, hex('816161'), hex('01')],
 		'legacy record length': [hex('d869a1'), field('length'), hex('1a3b9aca00')],
@@ -132,7 +195,7 @@ suite('tags do not convert arrays or objects', function () {
 	}
 	for (const [label, parts] of Object.entries(cases)) {
 		test(label, () => {
-			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type/)
+			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type|Invalid bundled string length/)
 		})
 	}
 
@@ -142,6 +205,10 @@ suite('tags do not convert arrays or objects', function () {
 		assert.strictEqual(decode(hex('c5822003')), 1.5)
 		assert.strictEqual(decode(encoded(/a+/gi)).flags, 'gi')
 		assert.strictEqual(decode(encoded(new TypeError('x'))).message, 'x')
+		const error = new Error()
+		error.message = { code: 1 } // possible to encode, so it must decode
+		assert.strictEqual(decode(encoded(error)).message, '[object Object]')
+		assert.strictEqual(decode(Buffer.concat([hex('d81b82'), nested, nested])).message, '[object Object]')
 	})
 
 	test('a record id that no tag can refer to is not stored', () => {

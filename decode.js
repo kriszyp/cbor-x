@@ -24,11 +24,12 @@ let objectSizeLimit = maxObjectSize // objects are limited by both maxObjectSize
 // Packed prefixes/suffixes, and conversions of referenced values, copy data that the source only holds once, so a small
 // source can expand without bound. This is the approximate number of bytes one decode call may add that way.
 let maxPackedExpansion = 0x4000000
-const MAX_PACKED_TABLE_COPIES = 0x800000 // entries that nested packed tables may copy from outer tables, per value
+const MAX_PACKED_TABLE_COPIES = 0x800000 // entries that nested packed tables may copy, per value
+const MAX_COMPILED_KEYS_LENGTH = 0x40000 // referenced keys can repeat, so the source of a compiled reader needs a limit
 let expansionBudget = maxPackedExpansion
-let conversionAllowance = 0
+let conversionAllowance = 0 // items that can still be copied without being expansion, see spendCopy
 let packedTableBudget = MAX_PACKED_TABLE_COPIES
-let nestedDepth = 0 // greater than zero while inside a callback that may start another decode
+let nestedDepth = 0
 let strings = EMPTY_ARRAY
 let stringPosition = 0
 let currentDecoder = {}
@@ -133,13 +134,14 @@ export class Decoder {
 			return saveState(() => {
 				clearSource()
 				return this ? this.decode(source, end) : Decoder.prototype.decode.call(defaultOptions, source, end)
-			})
+			}, end > -1 && end < source.length ? end : source.length)
 		}
 		// past the view, the JS string readers would decode the missing bytes as zeros instead of failing as truncated
 		srcEnd = end > -1 && end < source.length ? end : source.length
-		conversionAllowance = srcEnd
-		// a decode nested in another one spends from the outer budget, so nesting can not multiply it
-		if (!nestedDepth) expansionBudget = maxPackedExpansion
+		if (!nestedDepth) { // a nested decode spends from the outer budget, so nesting can not multiply it
+			conversionAllowance = srcEnd
+			expansionBudget = maxPackedExpansion
+		}
 		position = 0
 		stringPosition = 0
 		srcStringEnd = 0
@@ -184,7 +186,7 @@ export class Decoder {
 			return saveState(() => {
 				clearSource()
 				return this ? this.decodeMultiple(source, forEach) : defaultDecoder.decodeMultiple(source, forEach)
-			})
+			}, source.length)
 		}
 		let values, lastPosition = 0
 		try {
@@ -193,14 +195,14 @@ export class Decoder {
 			let value = this ? this.decode(source, size) : defaultDecoder.decode(source, size)
 			if (forEach) {
 				let end = position
-				if (forEach(value) === false) {
+				if (callForEach(forEach, value) === false) {
 					return
 				}
 				while(end < size) {
 					lastPosition = end
 					value = checkedRead()
 					end = position
-					if (forEach(value) === false) {
+					if (callForEach(forEach, value) === false) {
 						return
 					}
 				}
@@ -224,6 +226,18 @@ export class Decoder {
 			clearSource()
 		}
 	}
+}
+// Anything a forEach callback decodes is independent of the sequence, so it does not share the budget of the sequence.
+function callForEach(forEach, value) {
+	if (nestedDepth) return forEach(value)
+	let savedExpansionBudget = expansionBudget
+	let savedConversionAllowance = conversionAllowance
+	expansionBudget = maxPackedExpansion
+	conversionAllowance = Infinity
+	let result = forEach(value)
+	expansionBudget = savedExpansionBudget
+	conversionAllowance = savedConversionAllowance
+	return result
 }
 export function getPosition() {
 	return position
@@ -588,12 +602,15 @@ function createStructureReader(structure) {
 			let array = this.length == length ? this : this.slice(0, length)
 			if (currentDecoder.keyMap) array = array.map(key => currentDecoder.decodeKey(key))
 			// safeKey must come first, as it rejects keys that are expensive to convert to a string
-			compiledReader = new Function('r', 'return {' + array.map(safeKey).map(key => validName.test(key) ? key + ':r()' : ('[' + JSON.stringify(key) + ']:r()')).join(',') + '}')
-			if (this.compiledReader)
-				compiledReader.next = this.compiledReader // if there is an existing one, we store multiple readers as a linked list because it is usually pretty rare to have multiple readers (of different length) for the same structure
-			compiledReader.propertyCount = length
-			this.compiledReader = compiledReader
-			return compiledReader(read)
+			array = array.map(safeKey)
+			if (array.reduce((total, key) => total + key.length, 0) <= MAX_COMPILED_KEYS_LENGTH) {
+				compiledReader = new Function('r', 'return {' + array.map(key => validName.test(key) ? key + ':r()' : ('[' + JSON.stringify(key) + ']:r()')).join(',') + '}')
+				if (this.compiledReader)
+					compiledReader.next = this.compiledReader // if there is an existing one, we store multiple readers as a linked list because it is usually pretty rare to have multiple readers (of different length) for the same structure
+				compiledReader.propertyCount = length
+				this.compiledReader = compiledReader
+				return compiledReader(read)
+			}
 		}
 		let object = {}
 		if (currentDecoder.keyMap) for (let i = 0; i < length; i++) object[safeKey(currentDecoder.decodeKey(this[i]))] = read()
@@ -627,16 +644,23 @@ function bytes(value) {
 		throw new Error('Invalid tag content, expected a byte string but got ' + typeof value)
 	return value
 }
-function spendExpansion(size) {
-	if ((expansionBudget -= size) < 0)
-		throw new Error(`Packed expansion exceeds ${maxPackedExpansion} bytes`)
+function numeric(value) {
+	if (typeof value !== 'number' && typeof value !== 'bigint')
+		throw new Error('Invalid tag content, expected a number but got ' + typeof value)
+	return value
 }
-// Account for converting (copying) a decoded value. Without references every item converted was read from its own byte of
-// the source, so only the conversions beyond the source size are expansion.
-function spendConversion(count, bytesPerItem) {
+// Account for copying decoded data. Without references every item copied was read from its own byte of the source, so only
+// the copies beyond the source size are expansion.
+function spendCopy(count, bytesPerItem) {
 	let excess = count - conversionAllowance
-	conversionAllowance = Math.max(0, -excess)
-	if (excess > 0) spendExpansion(excess * bytesPerItem)
+	if (excess > 0) {
+		// compared before spending, as an extension may catch the error and continue
+		if (excess * bytesPerItem > expansionBudget)
+			throw new Error(`Packed expansion exceeds ${maxPackedExpansion} bytes`)
+		expansionBudget -= excess * bytesPerItem
+		conversionAllowance = 0
+	} else
+		conversionAllowance = -excess
 }
 
 let readFixedString = readStringJS
@@ -1029,17 +1053,18 @@ export class Tag {
 
 currentExtensions[0] = (dateString) => {
 	// string date extension
+	if (typeof dateString === 'string') spendCopy(dateString.length, 1)
 	return new Date(scalar(dateString))
 }
 
 currentExtensions[1] = (epochSec) => {
 	// numeric date extension
-	return new Date(Math.round(scalar(epochSec) * 1000))
+	return new Date(Math.round(numeric(epochSec) * 1000))
 }
 
 currentExtensions[2] = (buffer) => {
 	// bigint extension
-	spendConversion(bytes(buffer).byteLength, 1)
+	spendCopy(bytes(buffer).byteLength, 1)
 	let value = BigInt(0)
 	for (let i = 0, l = buffer.byteLength; i < l; i++) {
 		value = BigInt(buffer[i]) + (value << BigInt(8))
@@ -1053,19 +1078,19 @@ currentExtensions[3] = (buffer) => {
 }
 currentExtensions[4] = (fraction) => {
 	// best to reparse to maintain accuracy
-	return +(scalar(fraction[1]) + 'e' + scalar(fraction[0]))
+	return +(numeric(fraction[1]) + 'e' + numeric(fraction[0]))
 }
 
 currentExtensions[5] = (fraction) => {
 	// probably not sufficiently accurate
-	return scalar(fraction[1]) * Math.exp(scalar(fraction[0]) * Math.log(2))
+	return numeric(fraction[1]) * Math.exp(numeric(fraction[0]) * Math.log(2))
 }
 
 // the registration of the record definition extension
 const recordDefinition = (id, structure) => {
 	if (!Array.isArray(structure)) throw new Error('Structure array is required in record definition')
 	id = scalar(id) - 0xe000
-	if (!(id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
+	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
 	let existingStructure = currentStructures[id]
 	if (existingStructure && existingStructure.isShared) {
 		(currentStructures.restoreStructures || (currentStructures.restoreStructures = []))[id] = existingStructure
@@ -1077,7 +1102,7 @@ const recordDefinition = (id, structure) => {
 currentExtensions[LEGACY_RECORD_INLINE_ID] = (data) => {
 	if (!Array.isArray(data)) throw new Error('Record must be an array')
 	let length = data.length
-	spendConversion(length, 64)
+	spendCopy(length, 64)
 	let structure = data[1]
 	recordDefinition(data[0], structure)
 	let object = {}
@@ -1088,20 +1113,23 @@ currentExtensions[LEGACY_RECORD_INLINE_ID] = (data) => {
 	return object
 }
 const legacyRecordDefinition = currentExtensions[LEGACY_RECORD_INLINE_ID]
-currentExtensions[14] = (value) => {
-	if (bundledStrings)
-		return bundledStrings[0].slice(bundledStrings.position0, bundledStrings.position0 += scalar(value))
-	return new Tag(value, 14)
+function readBundled(index, length) {
+	if (!(typeof length === 'number' && length >= 0)) // any other type or sign would corrupt the position
+		throw new Error('Invalid bundled string length')
+	let positionKey = index ? 'position1' : 'position0'
+	return bundledStrings[index].slice(bundledStrings[positionKey], bundledStrings[positionKey] += length)
 }
-currentExtensions[15] = (value) => {
-	if (bundledStrings)
-		return bundledStrings[1].slice(bundledStrings.position1, bundledStrings.position1 += scalar(value))
-	return new Tag(value, 15)
-}
-let glbl = { Error, RegExp }
+currentExtensions[14] = (value) => bundledStrings ? readBundled(0, value) : new Tag(value, 14)
+currentExtensions[15] = (value) => bundledStrings ? readBundled(1, value) : new Tag(value, 15)
 currentExtensions[27] = (data) => { // http://cbor.schmorp.de/generic-object
-	let create = glbl[scalar(data[0])] || Error
-	return create(scalar(data[1]), create === Error ? data[2] : scalar(data[2]))
+	if (!Array.isArray(data)) throw new Error('Generic object must be an array')
+	let [name, message, flags] = data
+	if (name === 'RegExp') {
+		if (typeof message === 'string') spendCopy(message.length, 1)
+		return RegExp(scalar(message), scalar(flags))
+	}
+	// the message of an encoded error can be any value, but must not be converted to a string
+	return Error(message !== null && typeof message === 'object' ? '[object Object]' : message, flags)
 }
 const packedTable = (read) => {
 	if (!(position < srcEnd)) throw endOfCBORError()
@@ -1111,8 +1139,10 @@ const packedTable = (read) => {
 	if (!Array.isArray(newPackedValues) || !newPackedValues.length)
 		throw new Error('Packed values structure must be followed by a 4 element array')
 	if (packedValues) {
-		if ((packedTableBudget -= Math.max(0, packedValues.length - newPackedValues.length)) < 0)
+		let copied = Math.max(packedValues.length, newPackedValues.length) // the new values can also be a reference
+		if (copied > packedTableBudget)
 			throw new Error('Nested packed values tables are too large')
+		packedTableBudget -= copied
 		newPackedValues = newPackedValues.concat(packedValues.slice(newPackedValues.length))
 	}
 	packedValues = newPackedValues
@@ -1160,6 +1190,7 @@ currentExtensions[28] = (read) => {
 	}
 	let id = referenceMap.id++
 	let startingPosition = position
+	let startingAllowance = conversionAllowance
 	let token = src[position]
 	let target
 	// TODO: handle Maps, Sets, and other types that can cycle; this is complicated, because you potentially need to read
@@ -1179,11 +1210,13 @@ currentExtensions[28] = (read) => {
 			// target
 			// reset the position so that the read can be repeated
 			position = startingPosition
+			conversionAllowance = startingAllowance
 			// the returned instance is our new target for references
 			target = targetProperties
 			referenceMap.set(id, { target })
 			targetProperties = read()
 		}
+		spendCopy(countProperties(targetProperties), 64) // this may be a reference to a value that was read before
 		return Object.assign(target, targetProperties)
 	}
 	refEntry.target = targetProperties // the placeholder wasn't used, replace with the deserialized one
@@ -1199,7 +1232,8 @@ currentExtensions[29] = (id) => {
 }
 
 currentExtensions[258] = (array) => {
-	if (array && array.length) spendConversion(array.length, 32)
+	if (!Array.isArray(array)) throw new Error('Set content must be an array')
+	spendCopy(array.length, 32)
 	return new Set(array)
 } // https://github.com/input-output-hk/cbor-sets-spec/blob/master/CBOR_SETS.md
 (currentExtensions[259] = (read) => {
@@ -1222,29 +1256,32 @@ currentExtensions[258] = (array) => {
 	return read()
 }).handlesRead = true
 function countProperties(value) {
-	if (typeof value === 'string' || ArrayBuffer.isView(value)) return value.length || 0
+	if (typeof value === 'string' || Array.isArray(value) || ArrayBuffer.isView(value)) return value.length || 0
 	return value && typeof value === 'object' ? Object.keys(value).length : 0
 }
-// Every check is made before copying. References can repeat either side, so both count as expansion.
+// References can repeat either side, so both are accounted for.
 function combine(a, b) {
 	if (typeof a === 'string') {
 		b = String(scalar(b))
-		spendExpansion(a.length + b.length)
+		spendCopy(a.length + b.length, 1)
 		return a + b
 	}
 	if (a instanceof Array) {
 		let length = a.length + (Array.isArray(b) ? b.length : 1)
 		if (length > maxArraySize) throw new Error(`Array length exceeds ${maxArraySize}`)
-		spendExpansion(length * 8)
+		spendCopy(length, 8)
 		return a.concat(b)
 	}
-	let count = countProperties(a) + countProperties(b)
-	spendExpansion(count * 64)
-	let object = Object.assign({}, a, b)
-	// the two sides may share properties, so only count the result if it could be too large
-	if (count > objectSizeLimit && Object.keys(object).length > objectSizeLimit)
-		throw new Error(`Property count exceeds ${objectSizeLimit}`)
-	return object
+	let countA = countProperties(a), countB = countProperties(b)
+	let tooLarge = Math.max(countA, countB) > objectSizeLimit
+	if (!tooLarge) {
+		spendCopy(countA + countB, 64)
+		let object = Object.assign({}, a, b)
+		// the two sides may share properties, so only count the result if it could be too large
+		tooLarge = countA + countB > objectSizeLimit && Object.keys(object).length > objectSizeLimit
+		if (!tooLarge) return object
+	}
+	throw new Error(`Property count exceeds ${objectSizeLimit}`)
 }
 function getPackedValues() {
 	if (!packedValues) {
@@ -1270,7 +1307,7 @@ currentExtensionRanges.push((tag, input) => {
 	if (tag >= 1811940352 && tag <= 1879048191)
 		return combine(input, getPackedValues().suffixes[tag - 1811939328])
 	if (tag == SHARED_DATA_TAG_ID) {// we do a special check for this so that we can keep the currentExtensions as densely stored array (v8 stores arrays densely under about 3000 elements)
-		spendExpansion((currentStructures.length + (packedValues ? packedValues.length : 0)) * 8)
+		spendCopy(currentStructures.length, 8)
 		return {
 			packedValues: packedValues,
 			structures: currentStructures.slice(0),
@@ -1313,13 +1350,13 @@ function registerTypedArray(TypedArray, tag) {
 					return new TypedArray(buffer.buffer, buffer.byteOffset, buffer.byteLength >> sizeShift);
 			}
 			// we have to slice/copy here to get a new ArrayBuffer, if we are not word/byte aligned
-			spendConversion(buffer.byteLength, 1)
+			spendCopy(buffer.byteLength, 1)
 			return new TypedArray(Uint8Array.prototype.slice.call(buffer, 0).buffer)
 		} : buffer => {
 			bytes(buffer)
 			if (!TypedArray)
 				throw new Error('Could not find typed array for code ' + tag)
-			spendConversion(buffer.byteLength, 1)
+			spendCopy(buffer.byteLength, 1)
 			let dv = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
 			let elements = buffer.length >> sizeShift
 			let ta = new TypedArray(elements)
@@ -1391,7 +1428,14 @@ function loadShared() {
 	}
 }
 
-function saveState(callback) {
+// sourceLength is the length of the nested source, or undefined if the callback only loads data of the application
+function saveState(callback, sourceLength) {
+	let nestedAllowance = Infinity
+	if (sourceLength >= 0) {
+		// an embedded source is part of the outer source, so decoding it again (from a reference) is expansion
+		nestedAllowance = Math.min(sourceLength, conversionAllowance)
+		spendCopy(sourceLength, 1)
+	}
 	let savedFragmentEnd = fragmentEnd
 	let savedFragmentReader = fragmentReadString
 	let savedReadFixedString = readFixedString
@@ -1420,6 +1464,7 @@ function saveState(callback) {
 	fragmentReadString = null
 	restoreMapsAsObject = false
 	nestedDepth++
+	conversionAllowance = nestedAllowance
 	try {
 		return callback()
 	} catch (error) {
@@ -1547,7 +1592,7 @@ export function setSizeLimits(limits) {
 	if (limits.maxMapSize) maxMapSize = limits.maxMapSize;
 	if (limits.maxArraySize) maxArraySize = limits.maxArraySize;
 	if (limits.maxObjectSize) maxObjectSize = limits.maxObjectSize;
-	if (typeof limits.maxPackedExpansion === 'number') maxPackedExpansion = limits.maxPackedExpansion; // zero is a valid limit
+	if (limits.maxPackedExpansion >= 0 && typeof limits.maxPackedExpansion === 'number') maxPackedExpansion = limits.maxPackedExpansion; // zero is a valid limit
 	objectSizeLimit = Math.min(maxObjectSize, maxMapSize)
 }
 
