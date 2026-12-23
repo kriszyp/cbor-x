@@ -183,6 +183,30 @@ suite('expansion limits', function () {
 		assert.strictEqual(compiled, 0)
 	})
 
+	test('a decoder does not keep expanded record definitions', () => {
+		const levels = 12, level = hex('d8338481d8e1e082f6e080')
+		const expanded = content => Buffer.concat([hex('d83384'), encoded([content]), hex('0082f6e080').subarray(1), ...Array(levels).fill(level), first])
+		for (const content of [[''], 'key'.repeat(100)]) {
+			const decoder = new Decoder({ structures: [] })
+			assert.throws(() => decoder.decode(Buffer.concat([hex('d9dffe8319e000'), typeof content === 'string' ? hex('81') : hex(''), expanded(content), hex('01')])), /larger than the source/)
+			assert.strictEqual(decoder.structures.length, 0)
+		}
+	})
+
+	test('a sequence shares the limit of compiled keys', () => {
+		const count = 600, length = hex('99' + count.toString(16).padStart(4, '0'))
+		const value = id => Buffer.concat([hex('d9dffe8319' + id), length, Buffer.alloc(count, 0xe0), items(...Array(3).fill(Buffer.concat([hex('d9' + id), length, Buffer.alloc(count, 1)])))])
+		const { Function } = globalThis
+		let compiled = 0
+		globalThis.Function = function(...args) { compiled++; return Function(...args) }
+		try {
+			decodeMultiple(Buffer.concat([table(['k'.repeat(1000)], [], [], value('e000')), value('e001'), value('e002')]), () => {})
+		} finally {
+			globalThis.Function = Function
+		}
+		assert.strictEqual(compiled, 1)
+	})
+
 	test('data without references is never limited', () => {
 		setSizeLimits({ maxPackedExpansion: 0 })
 		const values = [new Set(Array(5000).fill(0).map((_, i) => i)), new Float64Array(5000), new Uint16Array(3), 2n ** 200n, [new Set([new Set([1]), 2])]]

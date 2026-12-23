@@ -236,10 +236,12 @@ function callForEach(forEach, value) {
 	let savedConversionAllowance = conversionAllowance
 	expansionBudget = maxPackedExpansion
 	conversionAllowance = Infinity
+	let savedCompiledKeysBudget = compiledKeysBudget
 	compiledKeysBudget = MAX_COMPILED_KEYS_LENGTH
-	packedTableBudget = MAX_PACKED_TABLE_COPIES
+	packedTableBudget = MAX_PACKED_TABLE_COPIES // starts again with the next value
 	let result = forEach(value)
 	expansionBudget = savedExpansionBudget
+	compiledKeysBudget = savedCompiledKeysBudget
 	conversionAllowance = savedConversionAllowance
 	return result
 }
@@ -606,7 +608,7 @@ function createStructureReader(structure) {
 			let array = this.length == length ? this : this.slice(0, length)
 			if (currentDecoder.keyMap) array = array.map(key => currentDecoder.decodeKey(key))
 			array = array.map(safeKey)
-			let keysLength = array.reduce((total, key) => total + key.length, 0)
+			let keysLength = array.reduce((total, key) => total + key.length + 10, 0) // with the code for each property
 			if (keysLength > compiledKeysBudget)
 				this.slowReads = -100 // the budget may be sufficient in a later decode call
 			else {
@@ -1108,6 +1110,9 @@ currentExtensions[5] = (fraction) => {
 // the registration of the record definition extension
 const recordDefinition = (id, structure) => {
 	if (!Array.isArray(structure)) throw new Error('Structure array is required in record definition')
+	// a decoder can keep structures for later calls, so these can not be results of expansion
+	if (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000))
+		throw new Error('Record definition is larger than the source')
 	id = scalar(id) - 0xe000
 	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
 	let existingStructure = currentStructures[id]
