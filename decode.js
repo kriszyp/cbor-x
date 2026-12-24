@@ -1099,7 +1099,7 @@ currentExtensions[2] = (buffer) => {
 // appending single bytes to a large value takes quadratic time
 function readBignum(buffer, start, end) {
 	if (end - start > 32) {
-		let middle = (start + end) >>> 1
+		let middle = start + ((end - start) >>> 1)
 		return (readBignum(buffer, start, middle) << BigInt((end - middle) * 8)) | readBignum(buffer, middle, end)
 	}
 	let value = BigInt(0)
@@ -1124,6 +1124,7 @@ currentExtensions[5] = (fraction) => {
 	return numeric(fraction[1]) * Math.exp(numeric(fraction[0]) * Math.log(2))
 }
 
+const checkedDefinitions = new WeakSet()
 function recordId(id) {
 	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
 	return id
@@ -1134,9 +1135,11 @@ const recordDefinition = (id, structure) => {
 	id = recordId(id) - 0xe000
 	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
 	// a decoder can keep structures for later calls, so these can not be results of expansion
-	// (a referenced structure can be defined many times, but is only checked the first time)
-	if (!structure.read && (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000)))
-		throw new Error('Record definition is larger than the source')
+	if (!checkedDefinitions.has(structure)) { // a referenced structure can be defined many times
+		if (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000))
+			throw new Error('Record definition is larger than the source')
+		checkedDefinitions.add(structure)
+	}
 	let existingStructure = currentStructures[id]
 	if (existingStructure && existingStructure.isShared) {
 		(currentStructures.restoreStructures || (currentStructures.restoreStructures = []))[id] = existingStructure
@@ -1284,6 +1287,7 @@ currentExtensions[28] = (read) => {
 			// the first read may have copied more, and its result is kept
 			conversionAllowance = Math.min(conversionAllowance, remainingAllowance)
 		}
+		if (checkedDefinitions.has(target)) throw new Error('Record definition can not contain itself')
 		spendCopy(countProperties(targetProperties), 64) // this may be a reference to a value that was read before
 		return Object.assign(target, targetProperties)
 	}

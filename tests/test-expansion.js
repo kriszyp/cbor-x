@@ -23,6 +23,10 @@ function sharedNesting(levels = 40) {
 	return hex(value)
 }
 
+function prefixedText(levels) {
+	const level = hex('d8338481d8e1e082f6e080')
+	return Buffer.concat([hex('d8338481616182f6616180'), ...Array(levels).fill(level), first])
+}
 function assertThrown(callback) {
 	try {
 		callback()
@@ -248,6 +252,13 @@ suite('expansion limits', function () {
 		const source = hex('82d9dff9821a00000013cf1841d9dff9821a0000000acf006078416060')
 		const error = assertThrown(() => decode(Buffer.concat([source, Buffer.alloc(63, 120)]), source.length))
 		assert.isTrue(error.incomplete)
+	})
+
+	test('a record definition can not be an unfinished shared array', () => {
+		const text = hex('d81c82d9dffe8319e000d81d0001')
+		const decoder = new Decoder({ structures: [] })
+		assert.throws(() => decoder.decode(Buffer.concat([text, prefixedText(17)])), /Record definition can not contain itself/)
+		assert.isUndefined((decoder.structures[0] || [])[1])
 	})
 
 	test('a referenced record definition is only checked once', () => {
