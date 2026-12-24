@@ -188,19 +188,29 @@ suite('expansion limits', function () {
 		assert.deepStrictEqual(decode(items(encoded(new Tag(doubling(20), 43314)), small))[0], 'failed')
 	})
 
-	test('a repeated long record key is not compiled', () => {
-		const count = 1200, length = hex('99' + count.toString(16).padStart(4, '0')), key = 'k'.repeat(1000)
-		const record = Buffer.concat([hex('d9e000'), length, Buffer.alloc(count, 1)])
-		const source = table([key], [], [], Buffer.concat([hex('d9dffe8319e000'), length, Buffer.alloc(count, 0xe0), items(...Array(5).fill(record))]))
+	// each definition has 60 references to a key of 1000 characters, and enough records to compile a reader
+	const definitions = Array.from({ length: 30 }, (_, i) => {
+		const id = '19e0' + i.toString(16).padStart(2, '0'), length = hex('983c')
+		return Buffer.concat([hex('d9dffe83' + id), length, Buffer.alloc(60, 0xe0),
+			items(...Array(3).fill(Buffer.concat([hex('d9' + id.slice(2)), length, Buffer.alloc(60, 1)])))])
+	})
+	function countCompiled(callback) {
 		const { Function } = globalThis
 		let compiled = 0
 		globalThis.Function = function(...args) { compiled++; return Function(...args) }
 		try {
-			assert.deepStrictEqual(decode(source), Array(5).fill({ [key]: 1 }))
+			callback()
 		} finally {
 			globalThis.Function = Function
 		}
-		assert.strictEqual(compiled, 0)
+		return compiled
+	}
+
+	test('repeated long record keys are not compiled without limit', () => {
+		const key = 'k'.repeat(1000)
+		const compiled = countCompiled(() =>
+			assert.deepStrictEqual(decode(table([key], [], [], items(...definitions))), Array(30).fill(Array(3).fill({ [key]: 1 }))))
+		assert.strictEqual(compiled, 17) // about 1 MB
 	})
 
 	test('a decoder does not keep expanded record definitions', () => {
@@ -214,17 +224,9 @@ suite('expansion limits', function () {
 	})
 
 	test('a sequence shares the limit of compiled keys', () => {
-		const count = 600, length = hex('99' + count.toString(16).padStart(4, '0'))
-		const value = id => Buffer.concat([hex('d9dffe8319' + id), length, Buffer.alloc(count, 0xe0), items(...Array(3).fill(Buffer.concat([hex('d9' + id), length, Buffer.alloc(count, 1)])))])
-		const { Function } = globalThis
-		let compiled = 0
-		globalThis.Function = function(...args) { compiled++; return Function(...args) }
-		try {
-			decodeMultiple(Buffer.concat([table(['k'.repeat(1000)], [], [], value('e000')), value('e001'), value('e002')]), () => {})
-		} finally {
-			globalThis.Function = Function
-		}
-		assert.strictEqual(compiled, 1)
+		const compiled = countCompiled(() =>
+			decodeMultiple(Buffer.concat([table(['k'.repeat(1000)], [], [], definitions[0]), ...definitions.slice(1)]), () => {}))
+		assert.strictEqual(compiled, 17)
 	})
 
 	test('bundles that share one long string are limited', () => {
@@ -259,6 +261,17 @@ suite('expansion limits', function () {
 		const decoder = new Decoder({ structures: [] })
 		assert.throws(() => decoder.decode(Buffer.concat([text, prefixedText(17)])), /Record definition can not contain itself/)
 		assert.isUndefined((decoder.structures[0] || [])[1])
+	})
+
+	test('a decoder does not keep many expanded keys, or keys that are arrays', () => {
+		const text = 'k'.repeat(1000)
+		// each key is a different result of joining the prefix
+		const keys = Array.from({ length: 200 }, (_, i) => prefixed(encoded('key' + i)))
+		const define = keys => Buffer.concat([hex('d9dffe83'), hex('19e000'), keys, hex('01')])
+		const decoder = new Decoder({ structures: [] })
+		assert.throws(() => decoder.decode(table([0], [null, text], [], define(items(...keys)))), /Record definition is larger than the source/)
+		assert.throws(() => decoder.decode(table([0], [null, [text]], [], define(items(prefixed(encoded(['a'])))))), /Invalid property name type/)
+		assert.strictEqual(decoder.structures.length, 0)
 	})
 
 	test('a referenced record definition is only checked once', () => {

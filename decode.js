@@ -1125,6 +1125,15 @@ currentExtensions[5] = (fraction) => {
 }
 
 const checkedDefinitions = new WeakSet()
+function checkKeys(structure) {
+	let length = structure.length
+	for (let i = 0, l = structure.length; i < l; i++) {
+		let key = structure[i]
+		if (typeof key === 'string') length += key.length
+		else if (key !== null && typeof key === 'object') throw new Error('Invalid property name type object')
+	}
+	if (structure.length > srcEnd || length > srcEnd && length > 0x10000) throw new Error('Record definition is larger than the source')
+}
 function recordId(id) {
 	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
 	return id
@@ -1135,9 +1144,10 @@ const recordDefinition = (id, structure) => {
 	id = recordId(id) - 0xe000
 	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
 	// a decoder can keep structures for later calls, so these can not be results of expansion
-	if (!checkedDefinitions.has(structure)) { // a referenced structure can be defined many times
-		if (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000))
-			throw new Error('Record definition is larger than the source')
+	if (structure.length <= 64)
+		checkKeys(structure)
+	else if (!checkedDefinitions.has(structure)) { // a long referenced structure can be defined many times
+		checkKeys(structure)
 		checkedDefinitions.add(structure)
 	}
 	let existingStructure = currentStructures[id]
@@ -1287,7 +1297,7 @@ currentExtensions[28] = (read) => {
 			// the first read may have copied more, and its result is kept
 			conversionAllowance = Math.min(conversionAllowance, remainingAllowance)
 		}
-		if (checkedDefinitions.has(target)) throw new Error('Record definition can not contain itself')
+		if (target.read && Array.isArray(target)) throw new Error('Record definition can not contain itself')
 		spendCopy(countProperties(targetProperties), 64) // this may be a reference to a value that was read before
 		return Object.assign(target, targetProperties)
 	}
