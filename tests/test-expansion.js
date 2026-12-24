@@ -23,6 +23,15 @@ function sharedNesting(levels = 40) {
 	return hex(value)
 }
 
+function assertThrown(callback) {
+	try {
+		callback()
+	} catch (error) {
+		return error
+	}
+	assert.fail('expected an error')
+}
+
 suite('expansion limits', function () {
 	this.timeout(10000)
 	const defaults = { maxArraySize: 112810000, maxMapSize: 16810000, maxObjectSize: 16710000, maxPackedExpansion: 0x4000000 }
@@ -224,8 +233,22 @@ suite('expansion limits', function () {
 	test('encoded bundles are never limited', () => {
 		setSizeLimits({ maxPackedExpansion: 0 })
 		const bundler = new Encoder({ useRecords: false, bundleStrings: true })
-		const data = Array.from({ length: 20000 }, (_, i) => ['some text ' + i, 'un texte plus élevé ' + i])
+		const data = Array.from({ length: 20000 }, (_, i) => ['some text ' + i, 'un texte plus élevé ' + i, new RegExp('a regular expression ' + i)])
 		assert.deepStrictEqual(bundler.decode(bundler.encode(data)), data)
+	})
+
+	test('a cut-off bundled string is incomplete, and is not read past the end', () => {
+		const source = hex('82d9dff9821a00000013cf1841d9dff9821a0000000acf006078416060')
+		const error = assertThrown(() => decode(Buffer.concat([source, Buffer.alloc(63, 120)]), source.length))
+		assert.isTrue(error.incomplete)
+	})
+
+	test('a referenced record definition is only checked once', () => {
+		const keys = Buffer.concat([hex('9a00100000'), Buffer.alloc(0x100000)]) // 1M numeric keys
+		const definitions = Buffer.concat([hex('99ffff'), ...Array(65535).fill(hex('d9dfff8219e000e0'))])
+		const start = Date.now()
+		assert.strictEqual(decode(Buffer.concat([hex('d8338481'), keys, hex('8080'), definitions])).length, 65535)
+		assert.isBelow(Date.now() - start, 5000)
 	})
 
 	test('large bignums take less than quadratic time', () => {
@@ -242,7 +265,7 @@ suite('expansion limits', function () {
 		assert.strictEqual(decode(hex('c240')), BigInt(0))
 		assert.strictEqual(decode(hex('c2420001')), BigInt(1))
 		const start = Date.now()
-		const value = decode(Buffer.concat([hex('c25a00200000'), Buffer.alloc(0x200000, 0xab)])) // took minutes
+		const value = decode(Buffer.concat([hex('c25a00200000'), Buffer.alloc(0x200000, 0xab)]))
 		assert.strictEqual(decode(encoded(value)), value)
 		assert.isBelow(Date.now() - start, 5000)
 	})

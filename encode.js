@@ -610,9 +610,11 @@ export class Encoder extends Decoder {
 							value = BigInt(-1) - value;
 						}
 						let hex = value.toString(16); // shifting out single bytes takes quadratic time
-						if (hex.length & 1) hex = '0' + hex;
-						let bytes = new Uint8Array(hex.length >> 1);
-						for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+						let bytes = new Uint8Array((hex.length + 1) >> 1);
+						for (let i = 0, digit = hex.length & 1; i < hex.length; i++, digit++) {
+							let code = hex.charCodeAt(i);
+							bytes[digit >> 1] = (bytes[digit >> 1] << 4) | (code > 0x39 ? code - 0x57 : code - 0x30);
+						}
 						writeBuffer(bytes, makeRoom);
 						return;
 					}

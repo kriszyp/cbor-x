@@ -39,6 +39,7 @@ let srcString
 let srcStringStart = 0
 let srcStringEnd = 0
 let bundledStrings
+let bundlesEnd = 0 // the furthest position that bundled strings were read to
 let referenceMap
 let currentExtensions = []
 let currentExtensionRanges = []
@@ -150,6 +151,7 @@ export class Decoder {
 		srcString = null
 		strings = EMPTY_ARRAY
 		bundledStrings = null
+		bundlesEnd = 0
 		src = source
 		// this provides cached access to the data view for a buffer if it is getting reused, which is a recommend
 		// technique for getting data from a database where it can be copied into an existing buffer instead of creating
@@ -1093,7 +1095,7 @@ currentExtensions[2] = (buffer) => {
 	spendCopy(bytes(buffer).byteLength, 1)
 	return readBignum(buffer, 0, buffer.byteLength)
 }
-// joins halves, as appending single bytes takes quadratic time
+// appending single bytes to a large value takes quadratic time
 function readBignum(buffer, start, end) {
 	if (end - start > 32) {
 		let middle = (start + end) >> 1
@@ -1124,11 +1126,13 @@ currentExtensions[5] = (fraction) => {
 // the registration of the record definition extension
 const recordDefinition = (id, structure) => {
 	if (!Array.isArray(structure)) throw new Error('Structure array is required in record definition')
-	// a decoder can keep structures for later calls, so these can not be results of expansion
-	if (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000))
-		throw new Error('Record definition is larger than the source')
-	id = scalar(id) - 0xe000
+	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
+	id -= 0xe000
 	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
+	// a decoder can keep structures for later calls, so these can not be results of expansion
+	// (a referenced structure can be defined many times, but is only checked the first time)
+	if (!structure.read && (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000)))
+		throw new Error('Record definition is larger than the source')
 	let existingStructure = currentStructures[id]
 	if (existingStructure && existingStructure.isShared) {
 		(currentStructures.restoreStructures || (currentStructures.restoreStructures = []))[id] = existingStructure
@@ -1448,8 +1452,11 @@ function readBundleExt() {
 }
 function readBundledString() {
 	let length = readJustLength()
-	// any number of bundles can refer to the same strings
-	spendCopy(Math.max(Math.min(length, srcEnd - position), 0), 1)
+	let end = position + length
+	if (end > srcEnd) throw endOfCBORError(end)
+	// any number of bundles can refer to the same strings, and only the first read of them is not expansion
+	spendCopy(Math.min(length, Math.max(bundlesEnd - position, 0)), 1)
+	if (end > bundlesEnd) bundlesEnd = end
 	return readStringJS(length)
 }
 
@@ -1515,6 +1522,7 @@ function saveState(callback, sourceLength) {
 	let savedStrings = strings
 	let savedReferenceMap = referenceMap
 	let savedBundledStrings = bundledStrings
+	let savedBundlesEnd = bundlesEnd
 	let savedPackedValues = packedValues
 
 	// TODO: We may need to revisit this if we do more external calls to user code (since it could be slow)
@@ -1557,6 +1565,7 @@ function saveState(callback, sourceLength) {
 		strings = savedStrings
 		referenceMap = savedReferenceMap
 		bundledStrings = savedBundledStrings
+		bundlesEnd = savedBundlesEnd
 		packedValues = savedPackedValues
 		src = savedSrc
 		sequentialMode = savedSequentialMode
