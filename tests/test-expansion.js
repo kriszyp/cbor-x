@@ -150,7 +150,7 @@ suite('expansion limits', function () {
 	})
 
 	test('a referenced bignum is not converted to text repeatedly', () => {
-		setSizeLimits({ maxPackedExpansion: 10000 })
+		setSizeLimits({ maxPackedExpansion: 20000 })
 		for (const tag of ['d81b8260e0', 'd81b8266526567457870e0', 'c48200e0', 'c482e001', 'a1e000']) {
 			const source = count => table([10n ** 1000n], [], [], items(...Array(count).fill(hex(tag))))
 			assert.strictEqual(decode(source(2)).length, 2)

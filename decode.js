@@ -687,7 +687,8 @@ function numericToString(value) {
 }
 function bigintToString(value) {
 	let string = value.toString()
-	if (string.length > 100) spendCopy(string.length, 1)
+	// each source byte makes up to three digits, and the conversion is much slower than a copy
+	if (string.length > 100) spendCopy(Math.ceil(string.length / 3), 24)
 	return string
 }
 
