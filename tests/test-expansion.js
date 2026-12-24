@@ -23,6 +23,19 @@ function sharedNesting(levels = 40) {
 	return hex(value)
 }
 
+function prefixedText(levels) {
+	const level = hex('d8338481d8e1e082f6e080')
+	return Buffer.concat([hex('d8338481616182f6616180'), ...Array(levels).fill(level), first])
+}
+function assertThrown(callback) {
+	try {
+		callback()
+	} catch (error) {
+		return error
+	}
+	assert.fail('expected an error')
+}
+
 suite('expansion limits', function () {
 	this.timeout(10000)
 	const defaults = { maxArraySize: 112810000, maxMapSize: 16810000, maxObjectSize: 16710000, maxPackedExpansion: 0x4000000 }
@@ -141,12 +154,19 @@ suite('expansion limits', function () {
 	})
 
 	test('a referenced bignum is not converted to text repeatedly', () => {
-		setSizeLimits({ maxPackedExpansion: 10000 })
+		setSizeLimits({ maxPackedExpansion: 20000 })
 		for (const tag of ['d81b8260e0', 'd81b8266526567457870e0', 'c48200e0', 'c482e001', 'a1e000']) {
 			const source = count => table([10n ** 1000n], [], [], items(...Array(count).fill(hex(tag))))
 			assert.strictEqual(decode(source(2)).length, 2)
 			assert.throws(() => decode(source(40)), /Packed expansion exceeds/)
 		}
+	})
+
+	test('joining a referenced bignum to text is limited', () => {
+		setSizeLimits({ maxPackedExpansion: 100000 })
+		const source = count => table([10n ** 1000n], [null, 'a'], [], items(...Array(count).fill(prefixed(first))))
+		assert.strictEqual(decode(source(2))[1], 'a1' + '0'.repeat(1000))
+		assert.throws(() => decode(source(30)), /Packed expansion exceeds/)
 	})
 
 	test('nested decodes share the limit of packed tables, and one copy of the source', () => {
@@ -168,19 +188,29 @@ suite('expansion limits', function () {
 		assert.deepStrictEqual(decode(items(encoded(new Tag(doubling(20), 43314)), small))[0], 'failed')
 	})
 
-	test('a repeated long record key is not compiled', () => {
-		const count = 1200, length = hex('99' + count.toString(16).padStart(4, '0')), key = 'k'.repeat(1000)
-		const record = Buffer.concat([hex('d9e000'), length, Buffer.alloc(count, 1)])
-		const source = table([key], [], [], Buffer.concat([hex('d9dffe8319e000'), length, Buffer.alloc(count, 0xe0), items(...Array(5).fill(record))]))
+	// each definition has 60 references to a key of 1000 characters, and enough records to compile a reader
+	const definitions = Array.from({ length: 30 }, (_, i) => {
+		const id = '19e0' + i.toString(16).padStart(2, '0'), length = hex('983c')
+		return Buffer.concat([hex('d9dffe83' + id), length, Buffer.alloc(60, 0xe0),
+			items(...Array(3).fill(Buffer.concat([hex('d9' + id.slice(2)), length, Buffer.alloc(60, 1)])))])
+	})
+	function countCompiled(callback) {
 		const { Function } = globalThis
 		let compiled = 0
 		globalThis.Function = function(...args) { compiled++; return Function(...args) }
 		try {
-			assert.deepStrictEqual(decode(source), Array(5).fill({ [key]: 1 }))
+			callback()
 		} finally {
 			globalThis.Function = Function
 		}
-		assert.strictEqual(compiled, 0)
+		return compiled
+	}
+
+	test('repeated long record keys are not compiled without limit', () => {
+		const key = 'k'.repeat(1000)
+		const compiled = countCompiled(() =>
+			assert.deepStrictEqual(decode(table([key], [], [], items(...definitions))), Array(30).fill(Array(3).fill({ [key]: 1 }))))
+		assert.strictEqual(compiled, 17) // about 1 MB
 	})
 
 	test('a decoder does not keep expanded record definitions', () => {
@@ -194,17 +224,81 @@ suite('expansion limits', function () {
 	})
 
 	test('a sequence shares the limit of compiled keys', () => {
-		const count = 600, length = hex('99' + count.toString(16).padStart(4, '0'))
-		const value = id => Buffer.concat([hex('d9dffe8319' + id), length, Buffer.alloc(count, 0xe0), items(...Array(3).fill(Buffer.concat([hex('d9' + id), length, Buffer.alloc(count, 1)])))])
-		const { Function } = globalThis
-		let compiled = 0
-		globalThis.Function = function(...args) { compiled++; return Function(...args) }
-		try {
-			decodeMultiple(Buffer.concat([table(['k'.repeat(1000)], [], [], value('e000')), value('e001'), value('e002')]), () => {})
-		} finally {
-			globalThis.Function = Function
+		const compiled = countCompiled(() =>
+			decodeMultiple(Buffer.concat([table(['k'.repeat(1000)], [], [], definitions[0]), ...definitions.slice(1)]), () => {}))
+		assert.strictEqual(compiled, 17)
+	})
+
+	test('bundles that share one long string are limited', () => {
+		const text = encoded('x'.repeat(1000000))
+		const bundles = count => {
+			const parts = [hex('99' + count.toString(16).padStart(4, '0'))]
+			for (let i = 0; i < count; i++) {
+				const offset = (count - i) * 13 - 4 // each is 13 bytes, and the offset starts at its fifth byte
+				parts.push(hex('d9dff9821a' + offset.toString(16).padStart(8, '0') + 'ce1903e8'))
+			}
+			return Buffer.concat([...parts, text, hex('60')])
 		}
-		assert.strictEqual(compiled, 1)
+		assert.deepStrictEqual(decode(bundles(2)), Array(2).fill('x'.repeat(1000)))
+		assert.throws(() => decode(bundles(1000)), /Packed expansion exceeds/)
+	})
+
+	test('encoded bundles are never limited', () => {
+		setSizeLimits({ maxPackedExpansion: 0 })
+		const bundler = new Encoder({ useRecords: false, bundleStrings: true })
+		const data = Array.from({ length: 20000 }, (_, i) => ['some text ' + i, 'un texte plus élevé ' + i, new RegExp('a regular expression ' + i)])
+		assert.deepStrictEqual(bundler.decode(bundler.encode(data)), data)
+	})
+
+	test('a cut-off bundled string is incomplete, and is not read past the end', () => {
+		const source = hex('82d9dff9821a00000013cf1841d9dff9821a0000000acf006078416060')
+		const error = assertThrown(() => decode(Buffer.concat([source, Buffer.alloc(63, 120)]), source.length))
+		assert.isTrue(error.incomplete)
+	})
+
+	test('a record definition can not be an unfinished shared array', () => {
+		const text = hex('d81c82d9dffe8319e000d81d0001')
+		const decoder = new Decoder({ structures: [] })
+		assert.throws(() => decoder.decode(Buffer.concat([text, prefixedText(17)])), /Record definition can not contain itself/)
+		assert.isUndefined((decoder.structures[0] || [])[1])
+	})
+
+	test('a decoder does not keep many expanded keys, or keys that are arrays', () => {
+		const text = 'k'.repeat(1000)
+		// each key is a different result of joining the prefix
+		const keys = Array.from({ length: 200 }, (_, i) => prefixed(encoded('key' + i)))
+		const define = keys => Buffer.concat([hex('d9dffe83'), hex('19e000'), keys, hex('01')])
+		const decoder = new Decoder({ structures: [] })
+		assert.throws(() => decoder.decode(table([0], [null, text], [], define(items(...keys)))), /Record definition is larger than the source/)
+		assert.throws(() => decoder.decode(table([0], [null, [text]], [], define(items(prefixed(encoded(['a'])))))), /Invalid property name type/)
+		assert.strictEqual(decoder.structures.length, 0)
+	})
+
+	test('a referenced record definition is only checked once', () => {
+		const keys = Buffer.concat([hex('9a00100000'), Buffer.alloc(0x100000)]) // 1M numeric keys
+		const definitions = Buffer.concat([hex('99ffff'), ...Array(65535).fill(hex('d9dfff8219e000e0'))])
+		const start = Date.now()
+		assert.strictEqual(decode(Buffer.concat([hex('d8338481'), keys, hex('8080'), definitions])).length, 65535)
+		assert.isBelow(Date.now() - start, 5000)
+	})
+
+	test('large bignums take less than quadratic time', () => {
+		for (const length of [1, 9, 31, 32, 33, 64, 65, 1000, 4097]) {
+			const digits = Array.from({ length }, (_, i) => ((i * 37 + 129) & 0xff).toString(16).padStart(2, '0')).join('')
+			const value = BigInt('0x' + digits)
+			const source = Buffer.concat([hex('c259' + length.toString(16).padStart(4, '0')), hex(digits)])
+			assert.strictEqual(decode(source), value)
+			source[0] = 0xc3
+			assert.strictEqual(decode(source), BigInt(-1) - value)
+			assert.strictEqual(decode(encoded(value)), value)
+			assert.strictEqual(decode(encoded(-value)), -value)
+		}
+		assert.strictEqual(decode(hex('c240')), BigInt(0))
+		assert.strictEqual(decode(hex('c2420001')), BigInt(1))
+		const start = Date.now()
+		const value = decode(Buffer.concat([hex('c25a00200000'), Buffer.alloc(0x200000, 0xab)]))
+		assert.strictEqual(decode(encoded(value)), value)
+		assert.isBelow(Date.now() - start, 5000)
 	})
 
 	test('data without references is never limited', () => {
@@ -256,8 +350,12 @@ suite('tags do not convert arrays or objects', function () {
 		'epoch date string': [hex('c1'), field('1')],
 		'decimal fraction string': [hex('c48201'), field('1')],
 		'bundled string length': [hex('d9dff9821a00000008'), hex('ce6131'), hex('6060')],
+		'bundled string position': [hex('d9dff982'), nested, hex('00')],
+		'first bundled string length': [hex('d9dff9821a'), hex((nested.length + 6).toString(16).padStart(8, '0')), hex('ce'), nested, hex('6060')],
+		'second bundled string length': [hex('d9dff9821a'), hex((nested.length + 6).toString(16).padStart(8, '0')), hex('cf'), nested, hex('6060')],
 		'fractional bundled string length': [hex('d9dff9821a00000009'), hex('cff93e00'), hex('6060')],
 		'negative bundled string length': [hex('d9dff9821a00000007'), hex('cf20'), hex('6060')],
+		'record definitions text id': [hex('d9dffe83'), field('57344'), hex('816161'), hex('01')],
 		'record id': [hex('d9dfff83'), nested, hex('816161'), hex('01')],
 		'legacy record id': [hex('d86983'), nested, hex('816161'), hex('01')],
 		'legacy record length': [hex('d869a1'), field('length'), hex('1a3b9aca00')],
@@ -268,7 +366,7 @@ suite('tags do not convert arrays or objects', function () {
 	}
 	for (const [label, parts] of Object.entries(cases)) {
 		test(label, () => {
-			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type|Invalid bundled string length/)
+			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type|Invalid bundled string position or length/)
 		})
 	}
 

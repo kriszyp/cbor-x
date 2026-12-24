@@ -39,6 +39,7 @@ let srcString
 let srcStringStart = 0
 let srcStringEnd = 0
 let bundledStrings
+let bundlesEnd = 0 // the furthest position that bundled strings were read to
 let referenceMap
 let currentExtensions = []
 let currentExtensionRanges = []
@@ -150,6 +151,7 @@ export class Decoder {
 		srcString = null
 		strings = EMPTY_ARRAY
 		bundledStrings = null
+		bundlesEnd = 0
 		src = source
 		// this provides cached access to the data view for a buffer if it is getting reused, which is a recommend
 		// technique for getting data from a database where it can be copied into an existing buffer instead of creating
@@ -519,7 +521,7 @@ export function read() {
 					}
 					else if (token == RECORD_DEFINITIONS_ID) {
 						let length = readJustLength()
-						let id = scalar(read())
+						let id = recordId(read())
 						for (let i = 2; i < length; i++) {
 							recordDefinition(id++, read())
 						}
@@ -659,6 +661,12 @@ function numeric(value) {
 		throw new Error('Invalid tag content, expected a number but got ' + typeof value)
 	return value
 }
+function uint32(value) {
+	// the type is first, as the shift would convert an array to a string
+	if (typeof value !== 'number' || value >>> 0 !== value)
+		throw new Error('Invalid bundled string position or length')
+	return value
+}
 // Account for copying decoded data. Without references every item copied was read from its own byte of the source, so only
 // the copies beyond the source size are expansion.
 function spendCopy(count, bytesPerItem) {
@@ -679,7 +687,8 @@ function numericToString(value) {
 }
 function bigintToString(value) {
 	let string = value.toString()
-	if (string.length > 100) spendCopy(string.length, 1)
+	// each source byte makes up to three digits, and the conversion is much slower than a copy
+	if (string.length > 100) spendCopy(Math.ceil(string.length / 3), 24)
 	return string
 }
 
@@ -1085,8 +1094,16 @@ currentExtensions[1] = (epochSec) => {
 currentExtensions[2] = (buffer) => {
 	// bigint extension
 	spendCopy(bytes(buffer).byteLength, 1)
+	return readBignum(buffer, 0, buffer.byteLength)
+}
+// appending single bytes to a large value takes quadratic time
+function readBignum(buffer, start, end) {
+	if (end - start > 32) {
+		let middle = start + ((end - start) >>> 1)
+		return (readBignum(buffer, start, middle) << BigInt((end - middle) * 8)) | readBignum(buffer, middle, end)
+	}
 	let value = BigInt(0)
-	for (let i = 0, l = buffer.byteLength; i < l; i++) {
+	for (let i = start; i < end; i++) {
 		value = BigInt(buffer[i]) + (value << BigInt(8))
 	}
 	return value
@@ -1107,14 +1124,33 @@ currentExtensions[5] = (fraction) => {
 	return numeric(fraction[1]) * Math.exp(numeric(fraction[0]) * Math.log(2))
 }
 
+const checkedDefinitions = new WeakSet()
+function checkKeys(structure) {
+	let length = structure.length
+	if (length > srcEnd) throw new Error('Record definition is larger than the source')
+	for (let i = 0, l = length; i < l; i++) {
+		let key = structure[i]
+		if (typeof key === 'string') length += key.length
+		else if (key !== null && typeof key === 'object') throw new Error('Invalid property name type object')
+	}
+	if (length > srcEnd && length > 0x10000) throw new Error('Record definition is larger than the source')
+}
+function recordId(id) {
+	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
+	return id
+}
 // the registration of the record definition extension
 const recordDefinition = (id, structure) => {
 	if (!Array.isArray(structure)) throw new Error('Structure array is required in record definition')
-	// a decoder can keep structures for later calls, so these can not be results of expansion
-	if (structure.length > srcEnd || structure.some(key => typeof key === 'string' && key.length > srcEnd && key.length > 0x10000))
-		throw new Error('Record definition is larger than the source')
-	id = scalar(id) - 0xe000
+	id = recordId(id) - 0xe000
 	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
+	// a decoder can keep structures for later calls, so these can not be results of expansion
+	if (structure.length <= 64)
+		checkKeys(structure)
+	else if (!checkedDefinitions.has(structure)) { // a long referenced structure can be defined many times
+		checkKeys(structure)
+		checkedDefinitions.add(structure)
+	}
 	let existingStructure = currentStructures[id]
 	if (existingStructure && existingStructure.isShared) {
 		(currentStructures.restoreStructures || (currentStructures.restoreStructures = []))[id] = existingStructure
@@ -1139,15 +1175,13 @@ currentExtensions[LEGACY_RECORD_INLINE_ID] = (data) => {
 const legacyRecordDefinition = currentExtensions[LEGACY_RECORD_INLINE_ID]
 currentExtensions[14] = (value) => {
 	if (bundledStrings) {
-		if (value >>> 0 !== value) throw new Error('Invalid bundled string length')
-		return bundledStrings[0].slice(bundledStrings.position0, bundledStrings.position0 += value)
+		return bundledStrings[0].slice(bundledStrings.position0, bundledStrings.position0 += uint32(value))
 	}
 	return new Tag(value, 14)
 }
 currentExtensions[15] = (value) => {
 	if (bundledStrings) {
-		if (value >>> 0 !== value) throw new Error('Invalid bundled string length')
-		return bundledStrings[1].slice(bundledStrings.position1, bundledStrings.position1 += value)
+		return bundledStrings[1].slice(bundledStrings.position1, bundledStrings.position1 += uint32(value))
 	}
 	return new Tag(value, 15)
 }
@@ -1264,6 +1298,7 @@ currentExtensions[28] = (read) => {
 			// the first read may have copied more, and its result is kept
 			conversionAllowance = Math.min(conversionAllowance, remainingAllowance)
 		}
+		if (Array.isArray(target) && target.slowReads !== undefined) throw new Error('Record definition can not contain itself')
 		spendCopy(countProperties(targetProperties), 64) // this may be a reference to a value that was read before
 		return Object.assign(target, targetProperties)
 	}
@@ -1310,7 +1345,7 @@ function countProperties(value) {
 // References can repeat either side, so both are accounted for.
 function combine(a, b) {
 	if (typeof a === 'string') {
-		b = String(scalar(b))
+		b = typeof b === 'bigint' ? bigintToString(b) : String(scalar(b))
 		spendCopy(a.length + b.length, 1)
 		return a + b
 	}
@@ -1419,7 +1454,7 @@ function registerTypedArray(TypedArray, tag) {
 
 function readBundleExt() {
 	let length = readJustLength()
-	let bundlePosition = position + read()
+	let bundlePosition = position + uint32(read())
 	for (let i = 2; i < length; i++) {
 		// skip past bundles that were already read
 		let bundleLength = readJustLength() // this will increment position, so must add to position afterwards
@@ -1427,12 +1462,21 @@ function readBundleExt() {
 	}
 	let dataPosition = position
 	position = bundlePosition
-	bundledStrings = [readStringJS(readJustLength()), readStringJS(readJustLength())]
+	bundledStrings = [readBundledString(), readBundledString()]
 	bundledStrings.position0 = 0
 	bundledStrings.position1 = 0
 	bundledStrings.postBundlePosition = position
 	position = dataPosition
 	return read()
+}
+function readBundledString() {
+	let length = readJustLength()
+	let end = position + length
+	if (end > srcEnd) throw endOfCBORError(end)
+	// any number of bundles can refer to the same strings, and only the first read of them is not expansion
+	if (position < bundlesEnd) spendCopy(Math.min(length, bundlesEnd - position), 1)
+	if (end > bundlesEnd) bundlesEnd = end
+	return readStringJS(length)
 }
 
 function readJustLength() {
@@ -1497,6 +1541,7 @@ function saveState(callback, sourceLength) {
 	let savedStrings = strings
 	let savedReferenceMap = referenceMap
 	let savedBundledStrings = bundledStrings
+	let savedBundlesEnd = bundlesEnd
 	let savedPackedValues = packedValues
 
 	// TODO: We may need to revisit this if we do more external calls to user code (since it could be slow)
@@ -1539,6 +1584,7 @@ function saveState(callback, sourceLength) {
 		strings = savedStrings
 		referenceMap = savedReferenceMap
 		bundledStrings = savedBundledStrings
+		bundlesEnd = savedBundlesEnd
 		packedValues = savedPackedValues
 		src = savedSrc
 		sequentialMode = savedSequentialMode
