@@ -609,12 +609,11 @@ export class Encoder extends Decoder {
 							target[position++] = 0xc3 // tag 2
 							value = BigInt(-1) - value;
 						}
-						let bytes = [];
-						while (value) {
-							bytes.push(Number(value & BigInt(0xff)));
-							value >>= BigInt(8);
-						}
-						writeBuffer(new Uint8Array(bytes.reverse()), makeRoom);
+						let hex = value.toString(16); // shifting out single bytes takes quadratic time
+						if (hex.length & 1) hex = '0' + hex;
+						let bytes = new Uint8Array(hex.length >> 1);
+						for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+						writeBuffer(bytes, makeRoom);
 						return;
 					}
 				}

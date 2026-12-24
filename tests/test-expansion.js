@@ -207,6 +207,46 @@ suite('expansion limits', function () {
 		assert.strictEqual(compiled, 1)
 	})
 
+	test('bundles that share one long string are limited', () => {
+		const text = encoded('x'.repeat(1000000))
+		const bundles = count => {
+			const parts = [hex('99' + count.toString(16).padStart(4, '0'))]
+			for (let i = 0; i < count; i++) {
+				const offset = (count - i) * 13 - 4 // each is 13 bytes, and the offset starts at its fifth byte
+				parts.push(hex('d9dff9821a' + offset.toString(16).padStart(8, '0') + 'ce1903e8'))
+			}
+			return Buffer.concat([...parts, text, hex('60')])
+		}
+		assert.deepStrictEqual(decode(bundles(2)), Array(2).fill('x'.repeat(1000)))
+		assert.throws(() => decode(bundles(1000)), /Packed expansion exceeds/)
+	})
+
+	test('encoded bundles are never limited', () => {
+		setSizeLimits({ maxPackedExpansion: 0 })
+		const bundler = new Encoder({ useRecords: false, bundleStrings: true })
+		const data = Array.from({ length: 20000 }, (_, i) => ['some text ' + i, 'un texte plus élevé ' + i])
+		assert.deepStrictEqual(bundler.decode(bundler.encode(data)), data)
+	})
+
+	test('large bignums take less than quadratic time', () => {
+		for (const length of [1, 9, 31, 32, 33, 64, 65, 1000, 4097]) {
+			const digits = Array.from({ length }, (_, i) => ((i * 37 + 129) & 0xff).toString(16).padStart(2, '0')).join('')
+			const value = BigInt('0x' + digits)
+			const source = Buffer.concat([hex('c259' + length.toString(16).padStart(4, '0')), hex(digits)])
+			assert.strictEqual(decode(source), value)
+			source[0] = 0xc3
+			assert.strictEqual(decode(source), BigInt(-1) - value)
+			assert.strictEqual(decode(encoded(value)), value)
+			assert.strictEqual(decode(encoded(-value)), -value)
+		}
+		assert.strictEqual(decode(hex('c240')), BigInt(0))
+		assert.strictEqual(decode(hex('c2420001')), BigInt(1))
+		const start = Date.now()
+		const value = decode(Buffer.concat([hex('c25a00200000'), Buffer.alloc(0x200000, 0xab)])) // took minutes
+		assert.strictEqual(decode(encoded(value)), value)
+		assert.isBelow(Date.now() - start, 5000)
+	})
+
 	test('data without references is never limited', () => {
 		setSizeLimits({ maxPackedExpansion: 0 })
 		const values = [new Set(Array(5000).fill(0).map((_, i) => i)), new Float64Array(5000), new Uint16Array(3), 2n ** 200n, [new Set([new Set([1]), 2])]]
@@ -256,6 +296,9 @@ suite('tags do not convert arrays or objects', function () {
 		'epoch date string': [hex('c1'), field('1')],
 		'decimal fraction string': [hex('c48201'), field('1')],
 		'bundled string length': [hex('d9dff9821a00000008'), hex('ce6131'), hex('6060')],
+		'bundled string position': [hex('d9dff982'), nested, hex('00')],
+		'first bundled string length': [hex('d9dff9821a'), hex((nested.length + 6).toString(16).padStart(8, '0')), hex('ce'), nested, hex('6060')],
+		'second bundled string length': [hex('d9dff9821a'), hex((nested.length + 6).toString(16).padStart(8, '0')), hex('cf'), nested, hex('6060')],
 		'fractional bundled string length': [hex('d9dff9821a00000009'), hex('cff93e00'), hex('6060')],
 		'negative bundled string length': [hex('d9dff9821a00000007'), hex('cf20'), hex('6060')],
 		'record id': [hex('d9dfff83'), nested, hex('816161'), hex('01')],
@@ -268,7 +311,7 @@ suite('tags do not convert arrays or objects', function () {
 	}
 	for (const [label, parts] of Object.entries(cases)) {
 		test(label, () => {
-			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type|Invalid bundled string length/)
+			assert.throws(() => decode(Buffer.concat(parts)), /expected a|must be an array|Invalid property name type|Invalid bundled string position or length/)
 		})
 	}
 

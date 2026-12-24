@@ -659,6 +659,12 @@ function numeric(value) {
 		throw new Error('Invalid tag content, expected a number but got ' + typeof value)
 	return value
 }
+function uint32(value) {
+	// the type is first, as the shift would convert an array to a string
+	if (typeof value !== 'number' || value >>> 0 !== value)
+		throw new Error('Invalid bundled string position or length')
+	return value
+}
 // Account for copying decoded data. Without references every item copied was read from its own byte of the source, so only
 // the copies beyond the source size are expansion.
 function spendCopy(count, bytesPerItem) {
@@ -1085,8 +1091,16 @@ currentExtensions[1] = (epochSec) => {
 currentExtensions[2] = (buffer) => {
 	// bigint extension
 	spendCopy(bytes(buffer).byteLength, 1)
+	return readBignum(buffer, 0, buffer.byteLength)
+}
+// joins halves, as appending single bytes takes quadratic time
+function readBignum(buffer, start, end) {
+	if (end - start > 32) {
+		let middle = (start + end) >> 1
+		return (readBignum(buffer, start, middle) << BigInt((end - middle) * 8)) | readBignum(buffer, middle, end)
+	}
 	let value = BigInt(0)
-	for (let i = 0, l = buffer.byteLength; i < l; i++) {
+	for (let i = start; i < end; i++) {
 		value = BigInt(buffer[i]) + (value << BigInt(8))
 	}
 	return value
@@ -1139,15 +1153,13 @@ currentExtensions[LEGACY_RECORD_INLINE_ID] = (data) => {
 const legacyRecordDefinition = currentExtensions[LEGACY_RECORD_INLINE_ID]
 currentExtensions[14] = (value) => {
 	if (bundledStrings) {
-		if (value >>> 0 !== value) throw new Error('Invalid bundled string length')
-		return bundledStrings[0].slice(bundledStrings.position0, bundledStrings.position0 += value)
+		return bundledStrings[0].slice(bundledStrings.position0, bundledStrings.position0 += uint32(value))
 	}
 	return new Tag(value, 14)
 }
 currentExtensions[15] = (value) => {
 	if (bundledStrings) {
-		if (value >>> 0 !== value) throw new Error('Invalid bundled string length')
-		return bundledStrings[1].slice(bundledStrings.position1, bundledStrings.position1 += value)
+		return bundledStrings[1].slice(bundledStrings.position1, bundledStrings.position1 += uint32(value))
 	}
 	return new Tag(value, 15)
 }
@@ -1419,7 +1431,7 @@ function registerTypedArray(TypedArray, tag) {
 
 function readBundleExt() {
 	let length = readJustLength()
-	let bundlePosition = position + read()
+	let bundlePosition = position + uint32(read())
 	for (let i = 2; i < length; i++) {
 		// skip past bundles that were already read
 		let bundleLength = readJustLength() // this will increment position, so must add to position afterwards
@@ -1427,12 +1439,18 @@ function readBundleExt() {
 	}
 	let dataPosition = position
 	position = bundlePosition
-	bundledStrings = [readStringJS(readJustLength()), readStringJS(readJustLength())]
+	bundledStrings = [readBundledString(), readBundledString()]
 	bundledStrings.position0 = 0
 	bundledStrings.position1 = 0
 	bundledStrings.postBundlePosition = position
 	position = dataPosition
 	return read()
+}
+function readBundledString() {
+	let length = readJustLength()
+	// any number of bundles can refer to the same strings
+	spendCopy(Math.max(Math.min(length, srcEnd - position), 0), 1)
+	return readStringJS(length)
 }
 
 function readJustLength() {
