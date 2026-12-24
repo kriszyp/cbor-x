@@ -1127,12 +1127,13 @@ currentExtensions[5] = (fraction) => {
 const checkedDefinitions = new WeakSet()
 function checkKeys(structure) {
 	let length = structure.length
-	for (let i = 0, l = structure.length; i < l; i++) {
+	if (length > srcEnd) throw new Error('Record definition is larger than the source')
+	for (let i = 0, l = length; i < l; i++) {
 		let key = structure[i]
 		if (typeof key === 'string') length += key.length
 		else if (key !== null && typeof key === 'object') throw new Error('Invalid property name type object')
 	}
-	if (structure.length > srcEnd || length > srcEnd && length > 0x10000) throw new Error('Record definition is larger than the source')
+	if (length > srcEnd && length > 0x10000) throw new Error('Record definition is larger than the source')
 }
 function recordId(id) {
 	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
@@ -1297,7 +1298,7 @@ currentExtensions[28] = (read) => {
 			// the first read may have copied more, and its result is kept
 			conversionAllowance = Math.min(conversionAllowance, remainingAllowance)
 		}
-		if (target.read && Array.isArray(target)) throw new Error('Record definition can not contain itself')
+		if (Array.isArray(target) && target.slowReads !== undefined) throw new Error('Record definition can not contain itself')
 		spendCopy(countProperties(targetProperties), 64) // this may be a reference to a value that was read before
 		return Object.assign(target, targetProperties)
 	}
