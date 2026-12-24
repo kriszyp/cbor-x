@@ -521,7 +521,7 @@ export function read() {
 					}
 					else if (token == RECORD_DEFINITIONS_ID) {
 						let length = readJustLength()
-						let id = scalar(read())
+						let id = recordId(read())
 						for (let i = 2; i < length; i++) {
 							recordDefinition(id++, read())
 						}
@@ -1099,7 +1099,7 @@ currentExtensions[2] = (buffer) => {
 // appending single bytes to a large value takes quadratic time
 function readBignum(buffer, start, end) {
 	if (end - start > 32) {
-		let middle = (start + end) >> 1
+		let middle = (start + end) >>> 1
 		return (readBignum(buffer, start, middle) << BigInt((end - middle) * 8)) | readBignum(buffer, middle, end)
 	}
 	let value = BigInt(0)
@@ -1124,11 +1124,14 @@ currentExtensions[5] = (fraction) => {
 	return numeric(fraction[1]) * Math.exp(numeric(fraction[0]) * Math.log(2))
 }
 
+function recordId(id) {
+	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
+	return id
+}
 // the registration of the record definition extension
 const recordDefinition = (id, structure) => {
 	if (!Array.isArray(structure)) throw new Error('Structure array is required in record definition')
-	if (typeof id !== 'number') throw new Error('Invalid tag content, expected a number but got ' + typeof id)
-	id -= 0xe000
+	id = recordId(id) - 0xe000
 	if (!(Number.isInteger(id) && id >= 0 && id <= 0x1fff)) return // no tag can refer to it, and storing it could make the array huge and sparse
 	// a decoder can keep structures for later calls, so these can not be results of expansion
 	// (a referenced structure can be defined many times, but is only checked the first time)
@@ -1327,7 +1330,7 @@ function countProperties(value) {
 // References can repeat either side, so both are accounted for.
 function combine(a, b) {
 	if (typeof a === 'string') {
-		b = String(scalar(b))
+		b = typeof b === 'bigint' ? bigintToString(b) : String(scalar(b))
 		spendCopy(a.length + b.length, 1)
 		return a + b
 	}
@@ -1456,7 +1459,7 @@ function readBundledString() {
 	let end = position + length
 	if (end > srcEnd) throw endOfCBORError(end)
 	// any number of bundles can refer to the same strings, and only the first read of them is not expansion
-	spendCopy(Math.min(length, Math.max(bundlesEnd - position, 0)), 1)
+	if (position < bundlesEnd) spendCopy(Math.min(length, bundlesEnd - position), 1)
 	if (end > bundlesEnd) bundlesEnd = end
 	return readStringJS(length)
 }

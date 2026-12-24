@@ -158,6 +158,13 @@ suite('expansion limits', function () {
 		}
 	})
 
+	test('joining a referenced bignum to text is limited', () => {
+		setSizeLimits({ maxPackedExpansion: 100000 })
+		const source = count => table([10n ** 1000n], [null, 'a'], [], items(...Array(count).fill(prefixed(first))))
+		assert.strictEqual(decode(source(2))[1], 'a1' + '0'.repeat(1000))
+		assert.throws(() => decode(source(30)), /Packed expansion exceeds/)
+	})
+
 	test('nested decodes share the limit of packed tables, and one copy of the source', () => {
 		const sources = new Set()
 		addExtension({ tag: 43315, decode: bytes => { sources.add(bytes.buffer); return decode(bytes) } })
@@ -324,6 +331,7 @@ suite('tags do not convert arrays or objects', function () {
 		'second bundled string length': [hex('d9dff9821a'), hex((nested.length + 6).toString(16).padStart(8, '0')), hex('cf'), nested, hex('6060')],
 		'fractional bundled string length': [hex('d9dff9821a00000009'), hex('cff93e00'), hex('6060')],
 		'negative bundled string length': [hex('d9dff9821a00000007'), hex('cf20'), hex('6060')],
+		'record definitions text id': [hex('d9dffe83'), field('57344'), hex('816161'), hex('01')],
 		'record id': [hex('d9dfff83'), nested, hex('816161'), hex('01')],
 		'legacy record id': [hex('d86983'), nested, hex('816161'), hex('01')],
 		'legacy record length': [hex('d869a1'), field('length'), hex('1a3b9aca00')],
