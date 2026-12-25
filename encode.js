@@ -929,7 +929,7 @@ export class Encoder extends Decoder {
 				} else if (encodedValue[Symbol.asyncIterator]) {
 					for await (let asyncValue of encodedValue) {
 						restartEncoding();
-						if (asyncValue)
+						if (asyncValue && typeof asyncValue === 'object')
 							yield* encodeObjectAsAsyncIterable(asyncValue, iterateProperties.async || (iterateProperties.async = Object.create(null)));
 						else yield encoder.encode(asyncValue);
 					}

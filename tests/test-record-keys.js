@@ -40,6 +40,7 @@ suite('property names used by the record encoder', () => {
 		test(`${configuration} round trip a __keys__ property`, () => {
 			const encoder = configurations[configuration]()
 			const values = [{ a: 1 }, { a: 1, __keys__: 2 }, { a: 1, __keys__: 2, 0: 3 }, { a: 1, __keys__: { length: 4 } }, { __keys__: 5 }, { a: 6 }]
+			assert.deepEqual(encoder.decode(encoder.encode(values[1])), values[1]) // before { a: 1 } has a record
 			for (let i = 0; i < 3; i++) {
 				for (const value of values) assert.deepEqual(encoder.decode(encoder.encode(value)), value)
 				assert.deepEqual(encoder.decode(encoder.encode(values)), values)
@@ -63,7 +64,6 @@ suite('property names used by the record encoder', () => {
 				for (const key of after) if (!before.includes(key)) delete Object.prototype[key]
 			}
 			assert.deepEqual(after, before)
-			// decoding renames __proto__
 			assert.deepEqual(result, { [name === '__proto__' ? '__proto_' : name]: { polluted: [{ a: 1 }] } })
 		})
 	}
@@ -72,5 +72,13 @@ suite('property names used by the record encoder', () => {
 		const strings = ['b'.repeat(300), 'c'.repeat(300), 'd'.repeat(300)]
 		assert.deepEqual(streamed([items(), ...strings]), [[{ a: 1 }], ...strings])
 		assert.deepEqual(streamed(new Set([items(), ...strings]).values()), [[{ a: 1 }], ...strings])
+	})
+
+	test('values from an async iterator are streamed as they are', async () => {
+		const values = ['b'.repeat(300), 'c', '', 5, 0, true, false, null, 2n ** 70n, { a: 'd'.repeat(300) }, ['e'.repeat(300)]]
+		const source = (async function* () { yield* values })()
+		const chunks = []
+		for await (const chunk of new Encoder({ useRecords: false }).encodeAsAsyncIterable({ source, last: 1 })) chunks.push(Buffer.from(chunk))
+		assert.deepEqual(decode(Buffer.concat(chunks)), { source: values, last: 1 })
 	})
 })
