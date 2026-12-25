@@ -20,6 +20,8 @@ let bundledStrings = null
 const MAX_BUNDLE_SIZE = 0xf000
 const hasNonLatin = /[\u0080-\uFFFF]/
 const RECORD_SYMBOL = Symbol('record-id')
+// a symbol, so that it can not be mistaken for a transition to a property of that name
+const KEYS_SYMBOL = Symbol('keys')
 export class Encoder extends Decoder {
 	constructor(options) {
 		super(options)
@@ -734,7 +736,7 @@ export class Encoder extends Decoder {
 				target[position++] = recordId & 0xff
 			} else {
 				if (!keys)
-					keys = transition.__keys__ || (transition.__keys__ = Object.keys(object))
+					keys = transition[KEYS_SYMBOL] || (transition[KEYS_SYMBOL] = Object.keys(object))
 				if (parentRecordId === undefined) {
 					recordId = structures.nextId++
 					if (!recordId) {
