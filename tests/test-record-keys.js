@@ -1,5 +1,5 @@
 import { assert } from 'chai'
-import { Encoder } from '../node-index.js'
+import { Encoder, decode } from '../node-index.js'
 
 const objects = [Object.prototype, Array.prototype, Function.prototype, Object, Array, Array.prototype.push]
 
@@ -24,6 +24,7 @@ suite('property names used by the record encoder', () => {
 				let after
 				try {
 					const encoder = configurations[configuration]()
+					if (configuration.startsWith('limited')) encoder.encode([{ b: 1 }, { c: 1 }, { d: 1 }]) // use up the shared structures
 					for (let i = 0; i < 3; i++) encoder.encode(JSON.parse(payloads[target]))
 				} finally {
 					after = objects.map(Reflect.ownKeys)
@@ -35,7 +36,7 @@ suite('property names used by the record encoder', () => {
 			})
 		}
 
-		if (configuration === 'sequential') continue // decodes nested records as tags, whatever the names
+		if (configuration === 'sequential') continue // one instance can not alternate between encoding and decoding a sequence
 		test(`${configuration} round trip a __keys__ property`, () => {
 			const encoder = configurations[configuration]()
 			const values = [{ a: 1 }, { a: 1, __keys__: 2 }, { a: 1, __keys__: 2, 0: 3 }, { a: 1, __keys__: { length: 4 } }, { __keys__: 5 }, { a: 6 }]
@@ -45,4 +46,31 @@ suite('property names used by the record encoder', () => {
 			}
 		})
 	}
+
+	const items = function* () { yield { a: 1 } }
+	const streamed = value => decode(Buffer.concat([...new Encoder({ useRecords: false }).encodeAsIterable(value)]))
+
+	for (const name of ['__proto__', 'toString', 'async', 'element']) {
+		test(`an iterable under ${name} can be streamed`, () => {
+			const before = Reflect.ownKeys(Object.prototype)
+			const value = JSON.parse(`{"${name}":{"polluted":null}}`)
+			Object.getOwnPropertyDescriptor(value, name).value.polluted = items()
+			let result, after
+			try {
+				result = streamed(value)
+			} finally {
+				after = Reflect.ownKeys(Object.prototype)
+				for (const key of after) if (!before.includes(key)) delete Object.prototype[key]
+			}
+			assert.deepEqual(after, before)
+			// decoding renames __proto__
+			assert.deepEqual(result, { [name === '__proto__' ? '__proto_' : name]: { polluted: [{ a: 1 }] } })
+		})
+	}
+
+	test('long strings next to an iterable are streamed as strings', () => {
+		const strings = ['b'.repeat(300), 'c'.repeat(300), 'd'.repeat(300)]
+		assert.deepEqual(streamed([items(), ...strings]), [[{ a: 1 }], ...strings])
+		assert.deepEqual(streamed(new Set([items(), ...strings]).values()), [[{ a: 1 }], ...strings])
+	})
 })
