@@ -81,4 +81,11 @@ suite('property names used by the record encoder', () => {
 		for await (const chunk of new Encoder({ useRecords: false }).encodeAsAsyncIterable({ source, last: 1 })) chunks.push(Buffer.from(chunk))
 		assert.deepEqual(decode(Buffer.concat(chunks)), { source: values, last: 1 })
 	})
+
+	test('a function that can be iterated is streamed from an async iterator', async () => {
+		const callable = Object.assign(() => {}, { [Symbol.iterator]: items })
+		const chunks = []
+		for await (const chunk of new Encoder({ useRecords: false }).encodeAsAsyncIterable((async function* () { yield callable })())) chunks.push(Buffer.from(chunk))
+		assert.deepEqual(decode(Buffer.concat(chunks)), [[{ a: 1 }]])
+	})
 })

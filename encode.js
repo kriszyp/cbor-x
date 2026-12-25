@@ -846,7 +846,7 @@ export class Encoder extends Decoder {
 				for (let i = 0; i < length; i++) {
 					let value = object[i];
 					if (value && (typeof value === 'object' || position - start > chunkThreshold)) {
-						if (iterateProperties.element && typeof value === 'object')
+						if (iterateProperties.element && typeof value !== 'string')
 							yield* encodeObjectAsIterable(value, iterateProperties.element);
 						else
 							yield* tryEncode(value, iterateProperties, 'element');
@@ -856,7 +856,7 @@ export class Encoder extends Decoder {
 				target[position++] = 0x9f; // start indefinite array
 				for (let value of object) {
 					if (value && (typeof value === 'object' || position - start > chunkThreshold)) {
-						if (iterateProperties.element && typeof value === 'object')
+						if (iterateProperties.element && typeof value !== 'string')
 							yield* encodeObjectAsIterable(value, iterateProperties.element);
 						else
 							yield* tryEncode(value, iterateProperties, 'element');
@@ -929,7 +929,7 @@ export class Encoder extends Decoder {
 				} else if (encodedValue[Symbol.asyncIterator]) {
 					for await (let asyncValue of encodedValue) {
 						restartEncoding();
-						if (asyncValue && typeof asyncValue === 'object')
+						if (asyncValue && typeof asyncValue !== 'string')
 							yield* encodeObjectAsAsyncIterable(asyncValue, iterateProperties.async || (iterateProperties.async = Object.create(null)));
 						else yield encoder.encode(asyncValue);
 					}
