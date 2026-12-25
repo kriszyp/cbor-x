@@ -20,6 +20,8 @@ let bundledStrings = null
 const MAX_BUNDLE_SIZE = 0xf000
 const hasNonLatin = /[\u0080-\uFFFF]/
 const RECORD_SYMBOL = Symbol('record-id')
+// a symbol, so that it can not be mistaken for a transition to a property of that name
+const KEYS_SYMBOL = Symbol('keys')
 export class Encoder extends Decoder {
 	constructor(options) {
 		super(options)
@@ -734,7 +736,7 @@ export class Encoder extends Decoder {
 				target[position++] = recordId & 0xff
 			} else {
 				if (!keys)
-					keys = transition.__keys__ || (transition.__keys__ = Object.keys(object))
+					keys = transition[KEYS_SYMBOL] || (transition[KEYS_SYMBOL] = Object.keys(object))
 				if (parentRecordId === undefined) {
 					recordId = structures.nextId++
 					if (!recordId) {
@@ -844,7 +846,7 @@ export class Encoder extends Decoder {
 				for (let i = 0; i < length; i++) {
 					let value = object[i];
 					if (value && (typeof value === 'object' || position - start > chunkThreshold)) {
-						if (iterateProperties.element)
+						if (iterateProperties.element && typeof value !== 'string')
 							yield* encodeObjectAsIterable(value, iterateProperties.element);
 						else
 							yield* tryEncode(value, iterateProperties, 'element');
@@ -854,7 +856,7 @@ export class Encoder extends Decoder {
 				target[position++] = 0x9f; // start indefinite array
 				for (let value of object) {
 					if (value && (typeof value === 'object' || position - start > chunkThreshold)) {
-						if (iterateProperties.element)
+						if (iterateProperties.element && typeof value !== 'string')
 							yield* encodeObjectAsIterable(value, iterateProperties.element);
 						else
 							yield* tryEncode(value, iterateProperties, 'element');
@@ -891,7 +893,7 @@ export class Encoder extends Decoder {
 				}
 			} catch (error) {
 				if (error.iteratorNotHandled) {
-					iterateProperties[key] = {};
+					iterateProperties[key] = Object.create(null);
 					position = start + restart; // restart our position so we don't have partial data from last encode
 					yield* encodeObjectAsIterable.call(this, value, iterateProperties[key]);
 				} else throw error;
@@ -908,7 +910,7 @@ export class Encoder extends Decoder {
 				chunkThreshold = 100;
 			if (value && typeof value === 'object') {
 				encoder.encode(null, THROW_ON_ITERABLE); // start encoding
-				return encodeIterable(value, encoder.iterateProperties || (encoder.iterateProperties = {}), true);
+				return encodeIterable(value, encoder.iterateProperties || (encoder.iterateProperties = Object.create(null)), true);
 			}
 			return [encoder.encode(value)];
 		}
@@ -927,8 +929,8 @@ export class Encoder extends Decoder {
 				} else if (encodedValue[Symbol.asyncIterator]) {
 					for await (let asyncValue of encodedValue) {
 						restartEncoding();
-						if (asyncValue)
-							yield* encodeObjectAsAsyncIterable(asyncValue, iterateProperties.async || (iterateProperties.async = {}));
+						if (asyncValue && typeof asyncValue !== 'string')
+							yield* encodeObjectAsAsyncIterable(asyncValue, iterateProperties.async || (iterateProperties.async = Object.create(null)));
 						else yield encoder.encode(asyncValue);
 					}
 				} else {
