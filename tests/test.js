@@ -251,6 +251,12 @@ suite('CBOR basic tests', function(){
 		var deserialized = encoder.decode(serialized)
 		assert.deepEqual(deserialized, data)
 	})
+	test('pack with bundled strings, when the bundle is also a packed value', function(){
+		// with one distinct string, the bundle of strings equals the entry in the packed table
+		var data = ['hello', 'hello']
+		let encoder = new Encoder({ pack: true, bundleStrings: true })
+		assert.deepEqual(encoder.decode(encoder.encode(data)), data)
+	})
 	test('pack/unpack sample data with self-descriptive header', function(){
 		var data = sampleData
 		let encoder = new Encoder({ useSelfDescribedHeader: true })
