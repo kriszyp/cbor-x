@@ -184,7 +184,7 @@ export class Encoder extends Decoder {
 					return;
 				encode(value)
 				if (bundledStrings && bundledStrings.position) { // position is only set once a bundle has been started
-					writeBundles(start, encode)
+					writeUnpackedBundles()
 				}
 				encoder.offset = position // update the offset so next serialization doesn't write over our buffer, but can continue writing to same buffer sequentially
 				if (referenceMap && referenceMap.idsToInsert) {
@@ -257,6 +257,13 @@ export class Encoder extends Decoder {
 				samplingPackedValues = null
 			}
 		}
+		// the bundled strings must be written as strings, but they can be equal to a packed value
+		const writeUnpackedBundles = () => {
+			let objectMap = packedObjectMap
+			packedObjectMap = null
+			writeBundles(start, encode)
+			packedObjectMap = objectMap
+		}
 		const encode = (value) => {
 			if (position > safeEnd)
 				target = makeRoom(position)
@@ -317,7 +324,7 @@ export class Encoder extends Decoder {
 						extStart = position - start
 						position += 4 // reserve for writing bundle reference
 						if (bundledStrings.position) {
-							writeBundles(start, encode) // write the last bundles
+							writeUnpackedBundles() // write the last bundles
 						}
 						bundledStrings = ['', ''] // create new ones
 						bundledStrings.size = 0
