@@ -4,6 +4,10 @@ export enum FLOAT32_OPTIONS {
 	DECIMAL_ROUND = 3,
 	DECIMAL_FIT = 4
 }
+export const NEVER = FLOAT32_OPTIONS.NEVER
+export const ALWAYS = FLOAT32_OPTIONS.ALWAYS
+export const DECIMAL_ROUND = FLOAT32_OPTIONS.DECIMAL_ROUND
+export const DECIMAL_FIT = FLOAT32_OPTIONS.DECIMAL_FIT
 export interface SizeLimitOptions {
 	maxArraySize: number;
 	maxMapSize: number;
